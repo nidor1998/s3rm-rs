@@ -73,6 +73,10 @@ pub struct DeletionPipeline {
     ready: bool,
     prerequisites_checked: bool,
     deletion_stats_report: Arc<DeletionStatsReport>,
+    /// Handles of the tasks that supervise the lister, filter and deleter
+    /// stages and record their errors. Awaited before the pipeline reports
+    /// its result, so that no stage failure is recorded after `run()` returns.
+    stage_supervisors: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl DeletionPipeline {
@@ -107,6 +111,7 @@ impl DeletionPipeline {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         }
     }
 
@@ -312,6 +317,28 @@ impl DeletionPipeline {
             self.record_error(anyhow::anyhow!("terminator task panicked: {}", e));
         }
 
+        // Wait for every stage supervisor. A stage's output channel closes (which
+        // is what lets the terminator finish) before its supervisor has recorded
+        // the stage's error, so without this wait a failure could be recorded
+        // only after `run()` had already reported success.
+        let supervisors = std::mem::take(
+            &mut *self
+                .stage_supervisors
+                .lock()
+                .expect("stage supervisor list mutex poisoned"),
+        );
+        for supervisor in supervisors {
+            if let Err(e) = supervisor.await {
+                self.cancellation_token.cancel();
+                self.has_panic.store(true, Ordering::SeqCst);
+                error!("pipeline stage supervisor task panicked: {}", e);
+                self.record_error(anyhow::anyhow!(
+                    "pipeline stage supervisor task panicked: {}",
+                    e
+                ));
+            }
+        }
+
         // Promote warnings to errors if configured (checked once after all workers complete)
         if self.config.warn_as_error && self.has_warning.load(Ordering::SeqCst) {
             self.record_error(anyhow::anyhow!(
@@ -418,7 +445,7 @@ impl DeletionPipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
+        let supervisor = tokio::spawn(async move {
             let join_result = tokio::spawn(async move { filter.filter().await }).await;
 
             match join_result {
@@ -444,6 +471,15 @@ impl DeletionPipeline {
                 }
             }
         });
+        self.register_stage_supervisor(supervisor);
+    }
+
+    /// Remember a stage supervisor task so `execute_pipeline` can wait for it.
+    fn register_stage_supervisor(&self, supervisor: JoinHandle<()>) {
+        self.stage_supervisors
+            .lock()
+            .expect("stage supervisor list mutex poisoned")
+            .push(supervisor);
     }
 
     // -----------------------------------------------------------------------
@@ -460,7 +496,7 @@ impl DeletionPipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
+        let supervisor = tokio::spawn(async move {
             let lister = ObjectLister::new(stage);
             let join_result = tokio::spawn(async move { lister.list_target(max_keys).await }).await;
 
@@ -489,6 +525,7 @@ impl DeletionPipeline {
                 }
             }
         });
+        self.register_stage_supervisor(supervisor);
 
         receiver
     }
@@ -588,7 +625,7 @@ impl DeletionPipeline {
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
+            let supervisor = tokio::spawn(async move {
                 let filter = UserDefinedFilter::new(stage);
                 let join_result = tokio::spawn(async move { filter.filter().await }).await;
 
@@ -615,6 +652,7 @@ impl DeletionPipeline {
                     }
                 }
             });
+            self.register_stage_supervisor(supervisor);
 
             previous_stage_receiver = new_receiver;
         }
@@ -650,7 +688,7 @@ impl DeletionPipeline {
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
+            let supervisor = tokio::spawn(async move {
                 let join_result = tokio::spawn(async move { object_deleter.delete().await }).await;
 
                 match join_result {
@@ -683,6 +721,7 @@ impl DeletionPipeline {
                     }
                 }
             });
+            self.register_stage_supervisor(supervisor);
         }
 
         // Drop the cloned sender so the channel closes when all workers finish
@@ -741,6 +780,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         let (input_sender, input_receiver) = async_channel::bounded::<S3Object>(10);
@@ -788,6 +828,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         let (shared_sender, shared_receiver) = async_channel::bounded::<S3Object>(10);
@@ -852,6 +893,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         assert!(!pipeline.has_error());
@@ -881,6 +923,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.record_error(anyhow::anyhow!("test error"));
@@ -916,6 +959,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         let stats = pipeline.get_deletion_stats();
@@ -950,6 +994,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         // Create a stage and verify cancellation propagates
@@ -1118,6 +1163,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1164,6 +1210,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1206,6 +1253,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1273,6 +1321,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1343,6 +1392,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1396,6 +1446,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1447,6 +1498,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1487,6 +1539,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1526,6 +1579,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1562,6 +1616,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         // Pipeline should succeed — the flag is silently cleared (Requirement 5.6)
@@ -1600,6 +1655,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         // Should error: keep_latest_only requires delete_all_versions
@@ -1643,6 +1699,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         let result = pipeline.check_prerequisites().await;
@@ -1685,6 +1742,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         // Should error: delete_marker_only requires delete_all_versions
@@ -1729,6 +1787,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         // Should error: non-versioned bucket + delete_marker_only
@@ -1790,6 +1849,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1882,6 +1942,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -1996,6 +2057,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2207,6 +2269,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2348,6 +2411,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2412,6 +2476,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2628,6 +2693,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2707,6 +2773,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2778,6 +2845,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -2835,6 +2903,7 @@ mod tests {
                     ready: true,
                     prerequisites_checked: false,
                     deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+                    stage_supervisors: Mutex::new(Vec::new()),
                 };
 
                 pipeline.run().await;
@@ -2875,6 +2944,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         assert!(!pipeline.has_panic());
@@ -2903,6 +2973,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         assert!(!pipeline.has_panic());
@@ -2932,6 +3003,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         let receiver = pipeline.get_stats_receiver();
@@ -2969,6 +3041,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         assert!(pipeline.get_error_messages().is_none());
@@ -2996,6 +3069,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.record_error(anyhow::anyhow!("first error"));
@@ -3061,6 +3135,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false, // Force prerequisites check
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3143,6 +3218,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3209,6 +3285,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3274,6 +3351,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3338,6 +3416,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3402,6 +3481,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3482,6 +3562,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3660,6 +3741,7 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -3808,6 +3890,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.spawn_filter(Box::new(ErrorFilter));
@@ -3860,6 +3943,7 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.spawn_filter(Box::new(PanickingFilter));
@@ -3945,6 +4029,7 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -4158,6 +4243,86 @@ mod tests {
         }
     }
 
+    // A stage's error is recorded by its supervisor task, which runs after the
+    // stage has closed its output channel. `run()` must wait for the supervisors,
+    // otherwise it can return (and report success) before the error is recorded.
+    // The real window is a scheduling race, so this test widens it: a supervisor
+    // that records its error late must still be seen by the time `run()` returns.
+    #[tokio::test]
+    async fn run_waits_for_stage_supervisors_before_reporting() {
+        init_dummy_tracing_subscriber();
+
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage: Storage = Box::new(ListingMockStorage {
+            objects: vec![],
+            stats_sender,
+            has_warning: has_warning.clone(),
+        });
+
+        let recorded_events: Arc<Mutex<Vec<EventData>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut config = create_test_config();
+        config.force = true;
+        config.event_manager.register_callback(
+            crate::types::event_callback::EventType::ALL_EVENTS,
+            RecordingEventCallback {
+                events: recorded_events.clone(),
+            },
+            false,
+        );
+
+        let pipeline_has_error = Arc::new(AtomicBool::new(false));
+        let pipeline_errors = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut pipeline = DeletionPipeline {
+            config,
+            target: storage,
+            cancellation_token: create_pipeline_cancellation_token(),
+            stats_receiver,
+            has_error: pipeline_has_error.clone(),
+            has_panic: Arc::new(AtomicBool::new(false)),
+            has_warning,
+            errors: pipeline_errors.clone(),
+            ready: true,
+            prerequisites_checked: true,
+            deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+        };
+
+        // Stands in for a stage supervisor that is scheduled late: the stages
+        // (an empty listing) and the terminator finish long before it records.
+        pipeline.register_stage_supervisor(tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            pipeline_has_error.store(true, Ordering::SeqCst);
+            pipeline_errors
+                .lock()
+                .unwrap()
+                .push_back(anyhow::anyhow!("late stage error"));
+        }));
+
+        pipeline.run().await;
+
+        assert!(
+            pipeline.has_error(),
+            "run() returned before a stage supervisor recorded its error"
+        );
+        assert!(
+            pipeline.stage_supervisors.lock().unwrap().is_empty(),
+            "every stage supervisor must have been awaited"
+        );
+        assert!(
+            recorded_events.lock().unwrap().iter().any(|e| {
+                e.event_type
+                    .contains(crate::types::event_callback::EventType::PIPELINE_ERROR)
+            }),
+            "PIPELINE_ERROR must fire for an error recorded by a late supervisor"
+        );
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["late stage error".to_string()]
+        );
+    }
+
     #[tokio::test]
     async fn delete_worker_error_sets_has_error() {
         init_dummy_tracing_subscriber();
@@ -4198,6 +4363,7 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;
@@ -4255,6 +4421,7 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
         };
 
         pipeline.run().await;

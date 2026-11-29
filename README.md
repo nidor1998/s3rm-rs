@@ -270,7 +270,7 @@ s3rm is designed to adapt to a wide range of deletion scenarios:
 
 - **Progress bar** — real-time display of objects deleted, bytes reclaimed, and deletion rate (using [indicatif](https://docs.rs/indicatif/latest/indicatif/))
 - **Configurable verbosity** — from silent (`-qq`) to debug (`-vvv`)
-- **JSON logging** (`--json-tracing`, requires `--force`) — structured logs for integration with log aggregation systems
+- **JSON logging** (`--json-tracing`, requires `--force` or `--dry-run`) — structured logs for integration with log aggregation systems
 - **Event callbacks** — receive real-time deletion events via Lua scripts or Rust callbacks
 - **Colored output** — ANSI colors for improved readability (automatically disabled in non-TTY environments)
 
@@ -289,6 +289,8 @@ Example Lua filter script (`my_filter.lua`):
 
 ```lua
 -- Return true to delete the object, false to skip it.
+-- The return value must be a boolean: any other value (e.g. 0 or "false")
+-- is an error that stops the run. nil skips the object.
 -- The 'obj' table has fields: key, size, last_modified, version_id,
 -- e_tag, is_latest, is_delete_marker
 function filter(obj)
@@ -926,7 +928,7 @@ For more information, see `s3rm --help`.
 |--------|---------|-------------|
 | `-v` / `-vv` / `-vvv` | Warn | Increase verbosity level |
 | `-q` / `-qq` | | Decrease verbosity (quiet / silent) |
-| `--json-tracing` | `false` | Output structured JSON logs (requires `--force`) |
+| `--json-tracing` | `false` | Output structured JSON logs (requires `--force` or `--dry-run`) |
 | `--aws-sdk-tracing` | `false` | Include AWS SDK internal traces |
 | `--span-events-tracing` | `false` | Include span open/close events |
 | `--disable-color-tracing` | `false` | Disable colored log output |
@@ -1026,6 +1028,12 @@ Enable structured JSON logs for log aggregation systems (Datadog, Splunk, CloudW
 
 ```bash
 s3rm --json-tracing --force s3://my-bucket/temp/
+```
+
+`--json-tracing` cannot show the confirmation prompt, so it requires `--force` or `--dry-run`:
+
+```bash
+s3rm --json-tracing --dry-run s3://my-bucket/temp/
 ```
 
 ### Quiet mode
@@ -1212,7 +1220,7 @@ A deletion tool has two distinct failure modes: the operator asks for the wrong 
 
 1. **Confirmation prompt** (`src/safety/mod.rs`). The answer must be exactly `yes` after whitespace trimming; `y`, `YES`, `yep`, and an empty line are all rejected and the program prints `Deletion cancelled.` and exits 0. The prompt names the target as `s3://bucket/prefix`, and when no prefix was given it escalates to a highlighted "ALL objects in bucket … will be deleted (no prefix specified)" warning. It also reminds the operator that deletions from non-versioned buckets are unrecoverable and suggests `--dry-run`. The CLI installs its Ctrl+C handler only after the prompt returns, so Ctrl+C at the prompt terminates the process through the default signal handler instead of being swallowed.
 2. **Dry-run is a separate code path, not a flag checked deep inside the deleter.** With `--dry-run` the worker builds a synthetic success result from the buffer and never calls the batch or single deleter (`src/deleter/mod.rs`, `delete_buffered_objects`). Completions are logged with a `[dry-run]` prefix, `--dry-run` conflicts with `--force` at the argument-parser level, and the default log level is raised to Info so the preview is visible. The only S3 calls made are read-only: `ListObjects`/`ListObjectVersions`, `GetBucketVersioning`, and `HeadObject`/`GetObjectTagging` when attribute filters are configured, so the preview matches a real run exactly.
-3. **Non-interactive detection.** When stdin or stdout is not a terminal, or `--json-tracing` is on, a destructive run without `--force` or `--dry-run` fails with exit code 2 before any listing starts. `--json-tracing` additionally `requires = "force"` in clap. A subprocess test pins the exit code and the error text.
+3. **Non-interactive detection.** When stdin or stdout is not a terminal, or `--json-tracing` is on, a destructive run without `--force` or `--dry-run` fails with exit code 2 before any listing starts. `--json-tracing` is additionally rejected by clap unless `--force` or `--dry-run` is given. A subprocess test pins the exit code and the error text.
 4. **`--max-delete` is a hard cap.** Each worker increments a shared `AtomicU64` with `SeqCst` ordering *before* an object is admitted to its delete buffer. The first increment that exceeds the limit flushes only the already-admitted buffer, sets the warning flag, emits a `DELETE_FAILED` event, and cancels the pipeline. Because admission is counted globally before deletion, the cap cannot be overshot regardless of `--worker-size`. One nuance I verified in the code: a worker that had admitted an object but had not yet flushed it exits on cancellation without deleting, so with several workers the final count can land *below* the cap. It can never land above it.
 5. **Express One Zone auto-detection.** A bucket name ending in `--x-s3` forces `batch_size = 1` (with a warning if the operator asked for something else), disables parallel listing, and skips the versioning check that directory buckets do not support. `--allow-parallel-listings-in-express-one-zone` is the explicit opt-out.
 6. **Runtime prerequisite checks that also cover library users** (`DeletionPipeline::check_prerequisites`). Even when `Config` is built by hand and clap validation is bypassed, the pipeline refuses `--keep-latest-only` or `--filter-delete-marker-only` without `--delete-all-versions`, refuses `--if-match` together with `--delete-all-versions`, and refuses the two version-only modes on a bucket that has never been versioned. A versioning-*suspended* bucket is correctly treated as versioned, so `--delete-all-versions` really removes retained versions instead of quietly adding null delete markers.

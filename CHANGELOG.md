@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A Lua `filter()` that returns a non-boolean value (for example `0` or `"false"`) no longer causes the object to be
+  deleted. Lua treats every value except `nil` and `false` as true, so such a return value used to select the object.
+  It is now an error that stops the pipeline. `nil` (including a missing `return`) keeps the object, as before.
+- Batch deletion no longer issues `DeleteObject` fallback retries, or waits out the retry interval, after the
+  pipeline has been cancelled (Ctrl+C, `--max-delete`, or a fatal error in another worker). Objects whose fallback
+  was cancelled are reported as failed with the error from the `DeleteObjects` response.
+- `DeletionPipeline::run()` now waits until every stage has recorded its result. Previously `has_error()` could
+  still be `false`, and the `PIPELINE_ERROR` event could be skipped, immediately after a stage had failed.
+- `--json-tracing` can now be combined with `--dry-run`. It used to require `--force`, which conflicts with
+  `--dry-run`, so a dry run with JSON logs was impossible. `--json-tracing` alone is still rejected.
+
 ## [1.7.2] - 2026-11-28
 
 Dependency update.

@@ -166,6 +166,58 @@ fn parse_logging_options() {
     assert!(cli.disable_color_tracing);
 }
 
+// JSON logging cannot show the confirmation prompt, so it needs an option that
+// runs without one: --force or --dry-run.
+#[test]
+fn json_tracing_is_accepted_with_dry_run() {
+    for dry_run_flag in ["--dry-run", "-d"] {
+        let cli =
+            parse_from_args(vec!["s3rm", "s3://bucket/", "--json-tracing", dry_run_flag]).unwrap();
+        assert!(cli.json_tracing);
+        assert!(cli.dry_run);
+        assert!(!cli.force);
+
+        let config = Config::try_from(cli).unwrap();
+        assert!(config.dry_run);
+        assert!(!config.force);
+        assert!(config.tracing_config.unwrap().json_tracing);
+    }
+}
+
+#[test]
+fn json_tracing_is_accepted_with_force() {
+    for force_flag in ["--force", "-f"] {
+        let cli =
+            parse_from_args(vec!["s3rm", "s3://bucket/", "--json-tracing", force_flag]).unwrap();
+        assert!(cli.json_tracing);
+        assert!(cli.force);
+        assert!(!cli.dry_run);
+    }
+}
+
+#[test]
+fn json_tracing_alone_is_rejected() {
+    let err = parse_from_args(vec!["s3rm", "s3://bucket/", "--json-tracing"]).unwrap_err();
+    assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+}
+
+#[test]
+fn dry_run_still_conflicts_with_force() {
+    for args in [
+        vec!["s3rm", "s3://bucket/", "--dry-run", "--force"],
+        vec![
+            "s3rm",
+            "s3://bucket/",
+            "--json-tracing",
+            "--dry-run",
+            "--force",
+        ],
+    ] {
+        let err = parse_from_args(args).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
 #[test]
 fn parse_retry_options() {
     let args = vec![

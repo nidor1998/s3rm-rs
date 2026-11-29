@@ -2090,6 +2090,93 @@ async fn batch_deleter_retryable_error_falls_back_to_single() {
 }
 
 #[tokio::test]
+async fn batch_deleter_fallback_issues_no_delete_after_cancellation() {
+    // Every key fails in the batch with a retryable error. Once the pipeline
+    // is cancelled, the fallback must not issue a single DeleteObject request.
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..5)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    for obj in &objects {
+        mock.batch_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+    }
+
+    let token = CancellationToken::new();
+    token.cancel();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token);
+    let config = make_test_config();
+
+    let result = deleter.delete(&objects, &config).await.unwrap();
+
+    // Cancelled before the first batch: nothing is requested or reported.
+    assert!(mock.delete_objects_calls.lock().unwrap().is_empty());
+    assert!(mock.delete_object_calls.lock().unwrap().is_empty());
+    assert!(result.deleted.is_empty());
+    assert!(result.failed.is_empty());
+}
+
+#[tokio::test]
+async fn batch_deleter_fallback_stops_retrying_when_cancelled_mid_retry() {
+    // The batch reports SlowDown for every key and every fallback DeleteObject
+    // fails too. Cancelling during the first retry sleep must end the fallback
+    // promptly: no further DeleteObject requests, and every key reported as
+    // failed with the batch error.
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..5)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    for obj in &objects {
+        mock.batch_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+        mock.delete_object_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+    }
+
+    let token = CancellationToken::new();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token.clone());
+    let mut config = make_test_config();
+    config.force_retry_config.force_retry_count = 3;
+    // Long enough that the test can only finish quickly through cancellation.
+    config.force_retry_config.force_retry_interval_milliseconds = 60_000;
+
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        token.cancel();
+    });
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deleter.delete(&objects, &config),
+    )
+    .await
+    .expect("fallback must stop promptly after cancellation")
+    .unwrap();
+    canceller.await.unwrap();
+
+    // Only the first attempt for the first key was made before cancellation.
+    let single_calls = mock.delete_object_calls.lock().unwrap();
+    assert_eq!(single_calls.len(), 1);
+    assert_eq!(single_calls[0].key, "key/0");
+
+    assert!(result.deleted.is_empty());
+    assert_eq!(result.failed.len(), 5);
+    assert!(result.failed.iter().all(|f| f.error_code == "SlowDown"));
+}
+
+#[tokio::test]
 async fn batch_deleter_retryable_error_without_key_retries_unaccounted_object() {
     // A retryable batch error entry that omits the key is attributed to the
     // object no response entry accounts for, and that object is retried by

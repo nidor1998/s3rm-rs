@@ -79,8 +79,8 @@ impl LuaFilterCallback {
         let func: mlua::Function = self.lua.get_engine().globals().get("filter")?;
 
         if self.callback_timeout.is_zero() {
-            let result: bool = func.call_async(table).await?;
-            Ok(result)
+            let result: mlua::Value = func.call_async(table).await?;
+            filter_decision(result)
         } else {
             let timeout_ms = self.callback_timeout.as_millis();
             let deadline = std::time::Instant::now() + self.callback_timeout;
@@ -110,16 +110,34 @@ impl LuaFilterCallback {
                     )
                 })?;
 
-            let result: mlua::Result<bool> = func.call_async(table).await;
+            let result: mlua::Result<mlua::Value> = func.call_async(table).await;
 
             // Remove the hook after execution
             self.lua.get_engine().remove_global_hook();
 
             match result {
-                Ok(v) => Ok(v),
+                Ok(v) => filter_decision(v),
                 Err(e) => Err(e.into()),
             }
         }
+    }
+}
+
+/// Convert the Lua `filter()` return value into a delete decision.
+///
+/// Lua treats every value except `nil` and `false` as truthy, so a script that
+/// returns `0` or `"false"` to mean "keep" would otherwise delete the object.
+/// Only a boolean is accepted as a decision. `nil` (e.g. a missing `return`)
+/// keeps the object, which is the safe direction. Any other type is an error,
+/// which stops the pipeline instead of guessing.
+fn filter_decision(value: mlua::Value) -> Result<bool> {
+    match value {
+        mlua::Value::Boolean(decision) => Ok(decision),
+        mlua::Value::Nil => Ok(false),
+        other => Err(anyhow::anyhow!(
+            "Lua filter() must return a boolean, but returned a {} value",
+            other.type_name()
+        )),
     }
 }
 
@@ -179,6 +197,49 @@ mod tests {
         let object = make_test_object("test-key");
         let result = callback.filter(&object).await.unwrap();
         assert!(!result);
+    }
+
+    // Lua truthiness must never turn a non-boolean return value into a deletion.
+    #[tokio::test]
+    async fn filter_non_boolean_return_is_error() {
+        for callback_timeout_ms in [0, 5000] {
+            for returned in ["0", "1", "\"false\"", "\"\"", "{}"] {
+                let mut callback =
+                    LuaFilterCallback::new(8 * 1024 * 1024, false, false, callback_timeout_ms);
+                callback
+                    .load_and_compile_from_string(&format!(
+                        "function filter(obj) return {returned} end"
+                    ))
+                    .unwrap();
+
+                let object = make_test_object("test-key");
+                let result = callback.filter(&object).await;
+                let err_msg = result
+                    .expect_err(&format!("returning {returned} must be an error"))
+                    .to_string();
+                assert!(
+                    err_msg.contains("must return a boolean"),
+                    "unexpected error for {returned}: {err_msg}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_nil_return_keeps_object() {
+        for callback_timeout_ms in [0, 5000] {
+            for script in [
+                "function filter(obj) return nil end",
+                "function filter(obj) end",
+            ] {
+                let mut callback =
+                    LuaFilterCallback::new(8 * 1024 * 1024, false, false, callback_timeout_ms);
+                callback.load_and_compile_from_string(script).unwrap();
+
+                let object = make_test_object("test-key");
+                assert!(!callback.filter(&object).await.unwrap());
+            }
+        }
     }
 
     #[tokio::test]

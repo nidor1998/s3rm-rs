@@ -11,6 +11,7 @@ use aws_sdk_s3::types::ObjectIdentifier;
 use tracing::{debug, warn};
 
 use crate::config::Config;
+use crate::types::token::PipelineCancellationToken;
 use crate::types::{DeletionStatistics, S3Object};
 
 use super::{DeleteResult, DeletedKey, Deleter, FailedKey};
@@ -50,11 +51,56 @@ pub(crate) fn is_retryable_error_code(code: &str) -> bool {
 /// via logging and the returned result contains per-key details.
 pub struct BatchDeleter {
     target: crate::storage::Storage,
+    /// Once cancelled, no further delete request is started.
+    cancellation_token: PipelineCancellationToken,
 }
 
 impl BatchDeleter {
     pub fn new(target: crate::storage::Storage) -> Self {
-        Self { target }
+        Self {
+            target,
+            cancellation_token: PipelineCancellationToken::new(),
+        }
+    }
+
+    /// Makes the deleter stop issuing delete requests (further batches and
+    /// single-delete fallback attempts) once `cancellation_token` is cancelled.
+    pub fn with_cancellation_token(
+        mut self,
+        cancellation_token: PipelineCancellationToken,
+    ) -> Self {
+        self.cancellation_token = cancellation_token;
+        self
+    }
+
+    /// Builds the failure recorded for a key whose fallback did not succeed.
+    fn fallback_failure(
+        key: &str,
+        version_id: Option<&str>,
+        code: &str,
+        message: &str,
+    ) -> FailedKey {
+        FailedKey {
+            key: key.to_string(),
+            version_id: version_id.map(|v| v.to_string()),
+            error_code: code.to_string(),
+            error_message: message.to_string(),
+        }
+    }
+
+    /// Logs that the fallback for `key` stopped because the pipeline was cancelled.
+    fn warn_fallback_cancelled(key: &str, version_id: Option<&str>, code: &str, message: &str) {
+        warn!(
+            key = key,
+            version_id = version_id,
+            code = code,
+            message = message,
+            "S3 DeleteObject fallback cancelled for key '{}': the pipeline has been cancelled. \
+             The object was not deleted: {} ({}).",
+            key,
+            code,
+            message,
+        );
     }
 
     /// Retries a failed key using individual DeleteObject calls with force-retry logic.
@@ -78,8 +124,21 @@ impl BatchDeleter {
         let force_retry_interval = config.force_retry_config.force_retry_interval_milliseconds;
 
         for attempt in 0..=force_retry_count {
+            // Never start a delete request after the pipeline has been cancelled
+            // (Ctrl+C, --max-delete, or a fatal error in another worker).
+            if self.cancellation_token.is_cancelled() {
+                Self::warn_fallback_cancelled(key, version_id, code, message);
+                return Err(Self::fallback_failure(key, version_id, code, message));
+            }
+
             if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(force_retry_interval)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(force_retry_interval)) => {}
+                    _ = self.cancellation_token.cancelled() => {
+                        Self::warn_fallback_cancelled(key, version_id, code, message);
+                        return Err(Self::fallback_failure(key, version_id, code, message));
+                    }
+                }
             }
 
             match self
@@ -123,12 +182,7 @@ impl BatchDeleter {
             message,
         );
 
-        Err(FailedKey {
-            key: key.to_string(),
-            version_id: version_id.map(|v| v.to_string()),
-            error_code: code.to_string(),
-            error_message: message.to_string(),
-        })
+        Err(Self::fallback_failure(key, version_id, code, message))
     }
 
     /// Retries an object via single DeleteObject (using its own key, version ID
@@ -514,6 +568,12 @@ impl Deleter for BatchDeleter {
         let batch_size = (config.batch_size as usize).min(MAX_BATCH_SIZE);
 
         for chunk in objects.chunks(batch_size) {
+            // Do not start another batch after the pipeline has been cancelled.
+            // The remaining objects are left untouched and unreported.
+            if self.cancellation_token.is_cancelled() {
+                break;
+            }
+
             let identifiers: Vec<ObjectIdentifier> = chunk
                 .iter()
                 .map(|obj| {

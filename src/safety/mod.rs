@@ -6,7 +6,7 @@
 //! - Force flag: Skips confirmation prompts
 //! - Max-delete threshold: Enforced at deletion time in ObjectDeleter
 //! - Non-TTY detection: Errors when no TTY and --force is not set
-//! - JSON logging: Errors when JSON logging and --force is not set
+//! - JSON logging: Errors when JSON logging is on and neither --force nor --dry-run is set
 //!
 //! Note: Object count and size estimation is handled by dry-run mode.
 //! The confirmation prompt shows the target prefix to make clear what

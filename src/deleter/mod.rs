@@ -118,6 +118,7 @@ impl ObjectDeleter {
     ) -> Self {
         // Clone the target storage for the deleter backend.
         let target_storage = base.target.clone();
+        let cancellation_token = base.cancellation_token.clone();
 
         let effective_batch_size = if base.config.batch_size <= 1 {
             1
@@ -128,7 +129,7 @@ impl ObjectDeleter {
         let deleter: Box<dyn Deleter> = if base.config.batch_size <= 1 {
             Box::new(SingleDeleter::new(target_storage))
         } else {
-            Box::new(BatchDeleter::new(target_storage))
+            Box::new(BatchDeleter::new(target_storage).with_cancellation_token(cancellation_token))
         };
 
         Self {

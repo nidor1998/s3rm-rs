@@ -783,6 +783,9 @@ Note: The statically linked binary cannot load C modules.
 ### Lua script error
 
 If a filter callback Lua script raises an error, s3rm will stop the operation and exit with error code `1`.
+The same applies when `filter()` returns anything other than a boolean or `nil`: Lua truthiness is not applied, so
+write `return string.find(obj.key, "%.tmp$") ~= nil` instead of `return string.find(obj.key, "%.tmp$")`.
+Objects selected before the error have already been deleted, so check a new script with `--dry-run` first.
 An event callback Lua script does not stop the operation — just shows a warning message.
 
 ### Size suffixes

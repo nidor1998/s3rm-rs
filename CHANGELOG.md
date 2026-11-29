@@ -25,8 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DeletionPipeline::run()` now waits until every stage has recorded its result. Previously `has_error()` could
   still be `false`, and the `PIPELINE_ERROR` event could be skipped, immediately after a stage had failed. Once
   the pipeline has been cancelled the wait is limited to 3 seconds: a stage still running after that (for example
-  a listing request in retry backoff, or a blocked filter callback) is aborted and its result is discarded, so
-  nothing is recorded after `run()` has returned.
+  a listing request in retry backoff, a stalled `DeleteObjects` request, or a blocked filter or event callback) is
+  aborted and its result is discarded, while a stage that finished on its own in the meantime still has its
+  result recorded. `run()` then waits up to another 3 seconds for the aborted stages to stop, so nothing is
+  recorded and no event is fired after it has returned. The one exception is a callback that blocks its thread
+  for longer than that: it cannot be interrupted and runs on until it returns. An S3 request that is aborted may
+  still be carried out by S3, so objects of a `DeleteObjects` request that was in flight for more than 3 seconds
+  after the cancellation can be deleted without being counted in the statistics.
 - `--json-tracing` can now be combined with `--dry-run`. It used to require `--force`, which conflicts with
   `--dry-run`, so a dry run with JSON logs was impossible. `--json-tracing` alone is still rejected.
 

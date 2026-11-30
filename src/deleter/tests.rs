@@ -6682,9 +6682,20 @@ fn extract_error_code_from_service_error_without_code_returns_unknown() {
 #[tokio::test]
 async fn a_worker_that_is_not_reporting_stops_when_asked_to() {
     let activity = Arc::new(ReportingActivity::default());
-    let worker = tokio::spawn(activity.worker().run(std::future::pending::<()>()));
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let worker = {
+        let polled = polled.clone();
+        tokio::spawn(activity.worker().run(async move {
+            polled.notify_one();
+            std::future::pending::<()>().await
+        }))
+    };
 
-    tokio::task::yield_now().await;
+    // The worker must be parked before it is asked to stop: one that is first
+    // polled afterwards stops without ever having to be woken. It parks in the
+    // same poll that sends the signal, which this single-threaded test cannot
+    // interleave with.
+    polled.notified().await;
     assert_eq!(activity.running(), 1);
 
     activity.request_stop();

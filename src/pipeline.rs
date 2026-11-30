@@ -4817,14 +4817,33 @@ mod tests {
         let stage_guard = SetOnDrop(stage_stopped.clone());
         let ran_past_await_point = Arc::new(AtomicBool::new(false));
         let ran_past_await_point_in_stage = ran_past_await_point.clone();
+        let probe_aborted = Arc::new(AtomicBool::new(false));
+        let probe_aborted_in_stage = probe_aborted.clone();
         pipeline.supervise_stage(
             async move {
                 let _guard = stage_guard;
                 cancellation_token.cancel();
-                // Busy, without yielding, until after the stage has been aborted.
-                std::thread::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 3 / 2);
+                // Busy, without yielding, until after the stage has been
+                // aborted, and then for a while longer, during which `run()`
+                // has to wait.
+                while !probe_aborted_in_stage.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(STAGE_SHUTDOWN_GRACE_PERIOD / 2);
                 tokio::task::yield_now().await;
                 ran_past_await_point_in_stage.store(true, Ordering::SeqCst);
+            },
+            |_| panic!("an aborted stage has no result to record"),
+        );
+
+        // Tells the stage above that it has been aborted, without relying on
+        // the clock: the stages are aborted in the order they were added, and
+        // this one, which is parked, is dropped as soon as it is aborted.
+        let probe_guard = SetOnDrop(probe_aborted);
+        pipeline.supervise_stage(
+            async move {
+                let _guard = probe_guard;
+                std::future::pending::<()>().await
             },
             |_| panic!("an aborted stage has no result to record"),
         );
@@ -4848,7 +4867,10 @@ mod tests {
     // The stage that outlasts the grace period may fail (or finish) on its own
     // before it is aborted. Its result must then be recorded as usual instead
     // of being discarded along with the stages that really are stuck.
-    #[tokio::test]
+    //
+    // The clock is paused, so the stage's timer and the grace period expire in
+    // that order however late the tasks are scheduled.
+    #[tokio::test(start_paused = true)]
     async fn run_records_the_error_of_a_stage_that_finishes_before_it_is_aborted() {
         init_dummy_tracing_subscriber();
 
@@ -5139,7 +5161,10 @@ mod tests {
 
     // A delete worker that is not reporting is asked to stop when the grace
     // period is over, and the wait ends as soon as it has.
-    #[tokio::test]
+    //
+    // The clock is paused, so the time measured below is the time the wait
+    // itself took, without any delay in scheduling this test.
+    #[tokio::test(start_paused = true)]
     async fn a_delete_worker_that_is_not_reporting_is_stopped_after_the_grace_period() {
         init_dummy_tracing_subscriber();
 

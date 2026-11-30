@@ -133,7 +133,7 @@ impl PromptHandler for StdioPromptHandler {
 /// Orchestrates all safety checks in a defined order:
 /// 1. Dry-run mode check (skip confirmation — pipeline runs but deletions are simulated)
 /// 2. Force flag check (skip all prompts)
-/// 3. Environment check (error if non-TTY or JSON logging without --force)
+/// 3. Environment check (error if non-TTY or JSON logging without --force or --dry-run)
 /// 4. User confirmation prompt (require exact "yes" input)
 ///
 /// Note: Dry-run mode does NOT abort the pipeline. The pipeline runs fully
@@ -215,7 +215,8 @@ impl SafetyChecker {
     ///    the pipeline runs but the deletion layer simulates deletions)
     /// 2. If `force` is true → return `Ok(())`
     /// 3. If non-interactive (non-TTY or JSON logging) → return `Err`
-    ///    (unsafe to proceed without confirmation and without `--force`)
+    ///    (unsafe to proceed without confirmation and without `--force` or
+    ///    `--dry-run`)
     /// 4. Prompt for confirmation (require exact "yes" input)
     ///
     /// Note: Object count/size estimation is handled by dry-run mode.

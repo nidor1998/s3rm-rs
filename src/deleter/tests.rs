@@ -62,6 +62,9 @@ struct HeadObjectCall {
 struct MockStorage {
     stats_sender: Sender<DeletionStatistics>,
     delete_object_calls: Arc<Mutex<Vec<DeleteObjectCall>>>,
+    /// Notified on every delete_object call, so a test can react to one
+    /// without depending on wall-clock timing.
+    delete_object_called: Arc<tokio::sync::Notify>,
     delete_objects_calls: Arc<Mutex<Vec<DeleteObjectsCall>>>,
     head_object_calls: Arc<Mutex<Vec<HeadObjectCall>>>,
     /// If set, delete_object returns this error for matching keys.
@@ -112,6 +115,7 @@ impl MockStorage {
         Self {
             stats_sender,
             delete_object_calls: Arc::new(Mutex::new(Vec::new())),
+            delete_object_called: Arc::new(tokio::sync::Notify::new()),
             delete_objects_calls: Arc::new(Mutex::new(Vec::new())),
             head_object_calls: Arc::new(Mutex::new(Vec::new())),
             delete_object_error_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -218,6 +222,7 @@ impl StorageTrait for MockStorage {
                 version_id: version_id.clone(),
                 if_match: if_match.clone(),
             });
+        self.delete_object_called.notify_one();
 
         // Return SDK error if set (takes precedence, fires once)
         if let Some(err) = self.delete_object_sdk_error.lock().unwrap().take() {
@@ -2152,8 +2157,13 @@ async fn batch_deleter_fallback_stops_retrying_when_cancelled_mid_retry() {
     // Long enough that the test can only finish quickly through cancellation.
     config.force_retry_config.force_retry_interval_milliseconds = 60_000;
 
+    // Cancel as soon as the first fallback attempt has been made. The test
+    // runtime is single-threaded and the deleter does not yield between that
+    // attempt and the retry sleep, so the cancellation always lands in the
+    // sleep, whatever the load on the machine.
+    let first_attempt = mock.delete_object_called.clone();
     let canceller = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        first_attempt.notified().await;
         token.cancel();
     });
 

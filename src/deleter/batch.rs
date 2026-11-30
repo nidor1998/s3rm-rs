@@ -89,15 +89,33 @@ impl BatchDeleter {
     }
 
     /// Logs that the fallback for `key` stopped because the pipeline was cancelled.
-    fn warn_fallback_cancelled(key: &str, version_id: Option<&str>, code: &str, message: &str) {
+    ///
+    /// `attempts_sent` is the number of DeleteObject requests already sent for
+    /// the key. All of them failed, but a request that failed on the client
+    /// side (a timeout, a dropped connection) may still have been applied by
+    /// S3, so the object is only known not to be deleted when none was sent.
+    fn warn_fallback_cancelled(
+        key: &str,
+        version_id: Option<&str>,
+        code: &str,
+        message: &str,
+        attempts_sent: u32,
+    ) {
+        let outcome = if attempts_sent == 0 {
+            "The object was not deleted"
+        } else {
+            "The object may not have been deleted"
+        };
         warn!(
             key = key,
             version_id = version_id,
             code = code,
             message = message,
+            attempts_sent = attempts_sent,
             "S3 DeleteObject fallback cancelled for key '{}': the pipeline has been cancelled. \
-             The object was not deleted: {} ({}).",
+             {}: {} ({}).",
             key,
+            outcome,
             code,
             message,
         );
@@ -126,8 +144,9 @@ impl BatchDeleter {
         for attempt in 0..=force_retry_count {
             // Never start a delete request after the pipeline has been cancelled
             // (Ctrl+C, --max-delete, or a fatal error in another worker).
+            // `attempt` requests have been sent for this key so far.
             if self.cancellation_token.is_cancelled() {
-                Self::warn_fallback_cancelled(key, version_id, code, message);
+                Self::warn_fallback_cancelled(key, version_id, code, message, attempt);
                 return Err(Self::fallback_failure(key, version_id, code, message));
             }
 
@@ -135,9 +154,17 @@ impl BatchDeleter {
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(force_retry_interval)) => {}
                     _ = self.cancellation_token.cancelled() => {
-                        Self::warn_fallback_cancelled(key, version_id, code, message);
+                        Self::warn_fallback_cancelled(key, version_id, code, message, attempt);
                         return Err(Self::fallback_failure(key, version_id, code, message));
                     }
+                }
+
+                // The `select!` above picks a ready branch at random, so the
+                // sleep can win when the timer and the cancellation are both
+                // ready. Check again so that no request follows a cancellation.
+                if self.cancellation_token.is_cancelled() {
+                    Self::warn_fallback_cancelled(key, version_id, code, message, attempt);
+                    return Err(Self::fallback_failure(key, version_id, code, message));
                 }
             }
 

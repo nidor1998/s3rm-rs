@@ -29,9 +29,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   aborted and its result is discarded, while a stage that finished on its own in the meantime still has its
   result recorded. `run()` then waits up to another 3 seconds for the aborted stages to stop, so nothing is
   recorded and no event is fired after it has returned. The one exception is a callback that blocks its thread
-  for longer than that: it cannot be interrupted and runs on until it returns. An S3 request that is aborted may
-  still be carried out by S3, so objects of a `DeleteObjects` request that was in flight for more than 3 seconds
-  after the cancellation can be deleted without being counted in the statistics.
+  for longer than that: it cannot be interrupted and runs on until it returns. `run()` does not wait for it, and
+  because such a callback keeps the event callback locked, `PIPELINE_ERROR`, `DELETE_CANCEL`, `PIPELINE_END` and
+  `STATS_REPORT` are dropped if they cannot be delivered within a further 3 seconds.
+  - A delete worker that has already received the result of its request is not aborted while it reports that
+    result (log, statistics, `DELETE_COMPLETE` / `DELETE_FAILED` events), even if that takes longer than 3 seconds
+    for a large batch with a slow event callback. It is aborted only once it has reported nothing for 3 seconds.
+  - A run in which a stage had to be aborted now sets the warning flag (`has_warning()`, promoted to an error
+    with `--warn-as-error`), because its statistics and events may be incomplete: an S3 request that is aborted
+    may still be carried out by S3. The exit code after Ctrl+C is still `130`. Objects of a `DeleteObjects` request that had not returned 3 seconds
+    after the cancellation (including one being retried by the SDK), or whose reporting was cut short by a
+    blocked callback, can be deleted without being counted in the statistics.
 - `--json-tracing` can now be combined with `--dry-run`. It used to require `--force`, which conflicts with
   `--dry-run`, so a dry run with JSON logs was impossible. `--json-tracing` alone is still rejected.
 

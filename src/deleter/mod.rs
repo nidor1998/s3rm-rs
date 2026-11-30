@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -107,6 +107,58 @@ pub struct ObjectDeleter {
     buffer: Vec<S3Object>,
     /// Effective batch size (min of config.batch_size and MAX_BATCH_SIZE).
     effective_batch_size: usize,
+    /// Tells the pipeline when this worker is reporting the results of a
+    /// deletion, so that a shutdown does not abort it in the middle.
+    reporting_activity: Arc<ReportingActivity>,
+}
+
+/// Tracks the delete workers that are reporting the results of a deletion
+/// they have already carried out (log lines, statistics, events).
+///
+/// A worker in that section does not observe the cancellation token, and must
+/// not be aborted either: the objects are gone, so cutting the report short
+/// leaves them missing from the statistics and the event stream. The pipeline
+/// therefore holds back the abort that follows a cancellation for as long as
+/// a worker is reporting and still getting on with it.
+#[derive(Debug, Default)]
+pub(crate) struct ReportingActivity {
+    /// Number of workers currently reporting results.
+    workers: AtomicUsize,
+    /// Number of results reported so far, by all workers.
+    reported: AtomicU64,
+}
+
+impl ReportingActivity {
+    /// Whether any worker is reporting results right now.
+    pub(crate) fn is_active(&self) -> bool {
+        self.workers.load(Ordering::SeqCst) > 0
+    }
+
+    /// Number of results reported so far. Only its changes are meaningful:
+    /// a value that stays the same means that no worker is making progress.
+    pub(crate) fn progress(&self) -> u64 {
+        self.reported.load(Ordering::SeqCst)
+    }
+
+    /// Mark the calling worker as reporting until the returned guard is dropped.
+    fn begin(self: &Arc<Self>) -> ReportingGuard {
+        self.workers.fetch_add(1, Ordering::SeqCst);
+        ReportingGuard(self.clone())
+    }
+
+    fn record_progress(&self) {
+        self.reported.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a worker as reporting results. Dropped when the worker has finished
+/// reporting, and also when it is aborted while doing so.
+struct ReportingGuard(Arc<ReportingActivity>);
+
+impl Drop for ReportingGuard {
+    fn drop(&mut self) {
+        self.0.workers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl ObjectDeleter {
@@ -140,7 +192,18 @@ impl ObjectDeleter {
             deleter,
             buffer: Vec::with_capacity(effective_batch_size),
             effective_batch_size,
+            reporting_activity: Arc::default(),
         }
+    }
+
+    /// Share the record of result reporting with the pipeline, which reads it
+    /// to decide when a worker can be aborted after a cancellation.
+    pub(crate) fn with_reporting_activity(
+        mut self,
+        reporting_activity: Arc<ReportingActivity>,
+    ) -> Self {
+        self.reporting_activity = reporting_activity;
+        self
     }
 
     /// Main entry point: read objects from channel, filter, and delete.
@@ -512,6 +575,11 @@ impl ObjectDeleter {
             }
         };
 
+        // From here on the outcome of the deletion is known and only has to be
+        // reported. Nothing below checks the cancellation token, and the guard
+        // keeps the pipeline from aborting this worker while it makes progress.
+        let reporting = self.reporting_activity.begin();
+
         // Emit per-object stats and events for successes.
         for dk in &delete_result.deleted {
             let lookup_key = (dk.key.clone(), dk.version_id.clone());
@@ -571,6 +639,7 @@ impl ObjectDeleter {
                 .event_manager
                 .trigger_event(event_data)
                 .await;
+            self.reporting_activity.record_progress();
         }
 
         // Emit per-object stats and events for failures.
@@ -588,7 +657,10 @@ impl ObjectDeleter {
                 .event_manager
                 .trigger_event(event_data)
                 .await;
+            self.reporting_activity.record_progress();
         }
+
+        drop(reporting);
 
         // Set warning flag and optionally stop pipeline on deletion failures.
         if !delete_result.failed.is_empty() {

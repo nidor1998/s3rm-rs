@@ -45,7 +45,8 @@ use crate::types::{DeletionStatistics, DeletionStats, DeletionStatsReport, S3Obj
 ///
 /// A delete worker that is reporting the results of a deletion it has already
 /// carried out is the exception to the first wait: it is given this long for
-/// each result, not for all of them (see `wait_for_shutdown_grace_period`).
+/// each result, not for all of them, and is not stopped in the middle (see
+/// `wait_for_shutdown_grace_period`).
 const STAGE_SHUTDOWN_GRACE_PERIOD: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(200)
 } else {
@@ -363,33 +364,62 @@ impl DeletionPipeline {
     /// reports it object by object (log, statistics, event callback) without
     /// observing the token, which can take longer than the grace period for a
     /// large batch and a slow callback. Aborting it would leave objects that
-    /// really were deleted out of the statistics and the event stream, so the
-    /// abort is held back while such a worker keeps reporting. It is only held
-    /// back while there is progress: once no result has been reported for a
-    /// whole grace period (a blocked callback), the stages are aborted anyway.
+    /// really were deleted out of the statistics and the event stream.
+    ///
+    /// So when the grace period is over the delete workers are not aborted but
+    /// asked to stop, which each of them does by itself, and only while it is
+    /// not reporting (see `ReportingActivity`). This returns once they have
+    /// all stopped, which is at once unless one of them is reporting. The
+    /// workers still running by then are waited for only as long as there is
+    /// progress:
+    ///
+    /// - reporting workers, until no result has been reported for a whole
+    ///   grace period (a blocked callback);
+    /// - a worker that is not reporting and has not stopped either (it has not
+    ///   reached an await point since it was asked to), until a whole grace
+    ///   period after it was asked to stop. It may be about to report results.
     async fn wait_for_shutdown_grace_period(&self) {
         self.cancellation_token.cancelled().await;
 
+        let activity = &self.reporting_activity;
         let poll_interval = STAGE_SHUTDOWN_GRACE_PERIOD / 20;
         let earliest_abort = tokio::time::Instant::now() + STAGE_SHUTDOWN_GRACE_PERIOD;
-        let mut last_progress = self.reporting_activity.progress();
+        let mut last_progress = activity.progress();
         let mut last_progress_at = tokio::time::Instant::now();
+        let mut stop_requested_at = None;
 
         loop {
-            tokio::time::sleep(poll_interval).await;
+            // The order matters: see `ReportingActivity::progress`.
+            let reporting = activity.reporting();
+            let running = activity.running();
+            let progress = activity.progress();
             let now = tokio::time::Instant::now();
 
-            let progress = self.reporting_activity.progress();
             if progress != last_progress {
                 last_progress = progress;
                 last_progress_at = now;
             }
 
-            let reporting = self.reporting_activity.is_active()
-                && now.duration_since(last_progress_at) < STAGE_SHUTDOWN_GRACE_PERIOD;
-            if now >= earliest_abort && !reporting {
-                return;
+            if now >= earliest_abort {
+                let stop_requested_at = *stop_requested_at.get_or_insert_with(|| {
+                    activity.request_stop();
+                    now
+                });
+
+                // A worker that is not reporting is given the grace period
+                // from the stop request, as it cannot have acted on it before.
+                let waiting_since = if running > reporting {
+                    last_progress_at.max(stop_requested_at)
+                } else {
+                    last_progress_at
+                };
+                if running == 0 || now.duration_since(waiting_since) >= STAGE_SHUTDOWN_GRACE_PERIOD
+                {
+                    return;
+                }
             }
+
+            tokio::time::sleep(poll_interval).await;
         }
     }
 
@@ -685,13 +715,30 @@ impl DeletionPipeline {
         F::Output: Send + 'static,
         R: FnOnce(Result<F::Output, JoinError>) + Send + 'static,
     {
+        self.supervise_stoppable_stage(async move { Some(stage.await) }, record_result);
+    }
+
+    /// Like `supervise_stage`, for a stage that can also stop by itself when
+    /// asked to, without a result: it then resolves to `None`, and is treated
+    /// exactly like a stage that was aborted.
+    fn supervise_stoppable_stage<F, T, R>(&self, stage: F, record_result: R)
+    where
+        F: Future<Output = Option<T>> + Send + 'static,
+        T: Send + 'static,
+        R: FnOnce(Result<T, JoinError>) + Send + 'static,
+    {
         let stage_task = tokio::spawn(stage);
         let stage = stage_task.abort_handle();
         let supervisor = tokio::spawn(async move {
             match stage_task.await {
+                Ok(None) => true,
                 Err(e) if e.is_cancelled() => true,
-                join_result => {
-                    record_result(join_result);
+                Ok(Some(output)) => {
+                    record_result(Ok(output));
+                    false
+                }
+                Err(e) => {
+                    record_result(Err(e));
                     false
                 }
             }
@@ -891,21 +938,25 @@ impl DeletionPipeline {
                 self.has_warning.clone(),
             );
 
+            let worker_activity = self.reporting_activity.worker();
             let mut object_deleter = ObjectDeleter::new(
                 stage,
                 worker_index,
                 self.deletion_stats_report.clone(),
                 delete_counter.clone(),
             )
-            .with_reporting_activity(self.reporting_activity.clone());
+            .with_reporting_activity(worker_activity.clone());
 
             let has_error = self.has_error.clone();
             let has_panic = self.has_panic.clone();
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            self.supervise_stage(
-                async move { object_deleter.delete().await },
+            // The worker stops by itself when it is asked to after a
+            // cancellation, so that it is never stopped while it is reporting
+            // the results of a deletion.
+            self.supervise_stoppable_stage(
+                worker_activity.run(async move { object_deleter.delete().await }),
                 move |join_result| match join_result {
                     Ok(Ok(())) => {
                         debug!(worker_index, "delete worker completed successfully.");
@@ -5036,6 +5087,90 @@ mod tests {
         );
         assert!(!pipeline.has_warning(), "no stage had to be aborted");
         assert!(!pipeline.has_error());
+    }
+
+    // The outcome of a deletion can arrive late in the grace period (a slow
+    // DeleteObjects response), with a callback that then takes a while over
+    // the first result. Nothing has been reported since the cancellation at
+    // that point, which must not make the worker look stuck.
+    #[tokio::test]
+    async fn a_delete_worker_that_starts_reporting_late_is_not_taken_for_stuck() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let pipeline = create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        let reported = Arc::new(AtomicBool::new(false));
+        let worker_activity = pipeline.reporting_activity.worker();
+        let worker = {
+            let worker_activity = worker_activity.clone();
+            let reported = reported.clone();
+            tokio::spawn(worker_activity.clone().run(async move {
+                // The deletion itself, which ends shortly before the grace
+                // period does.
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 8 / 10).await;
+
+                let reporting = worker_activity.begin();
+                // The first result, which is reported after the grace period
+                // has ended.
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 6 / 10).await;
+                worker_activity.record_progress();
+                reported.store(true, Ordering::SeqCst);
+                drop(reporting);
+            }))
+        };
+
+        cancellation_token.cancel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            pipeline.wait_for_shutdown_grace_period(),
+        )
+        .await
+        .expect("the wait must end once the worker has finished");
+
+        assert!(
+            reported.load(Ordering::SeqCst),
+            "the stages were to be aborted while a delete worker was reporting"
+        );
+        assert_eq!(worker.await.unwrap(), Some(()));
+    }
+
+    // A delete worker that is not reporting is asked to stop when the grace
+    // period is over, and the wait ends as soon as it has.
+    #[tokio::test]
+    async fn a_delete_worker_that_is_not_reporting_is_stopped_after_the_grace_period() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let pipeline = create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        let worker = tokio::spawn(
+            pipeline
+                .reporting_activity
+                .worker()
+                .run(std::future::pending::<()>()),
+        );
+
+        cancellation_token.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            pipeline.wait_for_shutdown_grace_period(),
+        )
+        .await
+        .expect("the wait must end once the worker has stopped");
+        let waited = started.elapsed();
+
+        assert!(waited >= STAGE_SHUTDOWN_GRACE_PERIOD);
+        assert!(
+            waited < STAGE_SHUTDOWN_GRACE_PERIOD * 2,
+            "a worker that stopped when asked to was waited for like a stuck one"
+        );
+        assert_eq!(worker.await.unwrap(), None);
     }
 
     /// Lets a test hold a thread inside a callback until it says otherwise.

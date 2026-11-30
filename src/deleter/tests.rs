@@ -6589,3 +6589,106 @@ fn extract_error_code_from_service_error_without_code_returns_unknown() {
 
     assert_eq!(extract_delete_object_error_code(&err), "unknown");
 }
+
+// ---------------------------------------------------------------------------
+// WorkerActivity: stopping a delete worker after a cancellation
+// ---------------------------------------------------------------------------
+
+// A worker that is waiting for something other than its own report (a stalled
+// S3 request) is stopped as soon as that is asked for.
+#[tokio::test]
+async fn a_worker_that_is_not_reporting_stops_when_asked_to() {
+    let activity = Arc::new(ReportingActivity::default());
+    let worker = tokio::spawn(activity.worker().run(std::future::pending::<()>()));
+
+    tokio::task::yield_now().await;
+    assert_eq!(activity.running(), 1);
+
+    activity.request_stop();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .expect("the worker must stop when asked to")
+        .unwrap();
+
+    assert_eq!(output, None);
+    assert_eq!(activity.running(), 0);
+}
+
+// The stop request can arrive while the worker is being polled, after it has
+// received the outcome of a deletion and before it has started to report it.
+// The worker must still be left to report all of it, and is only stopped once
+// it waits for something else.
+#[tokio::test]
+async fn a_worker_asked_to_stop_just_before_it_reports_finishes_the_report() {
+    let activity = Arc::new(ReportingActivity::default());
+    let worker_activity = activity.worker();
+    let reported = Arc::new(AtomicU64::new(0));
+
+    let output = {
+        let activity = activity.clone();
+        let worker_activity = worker_activity.clone();
+        let reported = reported.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            worker_activity.clone().run(async move {
+                // Within one poll: the request comes first, the report second.
+                activity.request_stop();
+                let reporting = worker_activity.begin();
+                for _ in 0..3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    reported.fetch_add(1, Ordering::SeqCst);
+                    worker_activity.record_progress();
+                }
+                drop(reporting);
+
+                std::future::pending::<()>().await;
+            }),
+        )
+        .await
+        .expect("the worker must stop once it has finished the report")
+    };
+
+    assert_eq!(output, None);
+    assert_eq!(
+        reported.load(Ordering::SeqCst),
+        3,
+        "the report was cut short"
+    );
+    assert_eq!(activity.reporting(), 0);
+    assert_eq!(activity.running(), 0);
+}
+
+// A worker that finishes by itself returns its result, also after it has been
+// asked to stop, and no longer counts as running.
+#[tokio::test]
+async fn a_worker_that_finishes_returns_its_result() {
+    let activity = Arc::new(ReportingActivity::default());
+
+    assert_eq!(activity.worker().run(async { 1 }).await, Some(1));
+    assert_eq!(activity.running(), 0);
+
+    let worker_activity = activity.worker();
+    let output = worker_activity
+        .clone()
+        .run(async {
+            let _reporting = worker_activity.begin();
+            activity.request_stop();
+            tokio::task::yield_now().await;
+            2
+        })
+        .await;
+    assert_eq!(output, Some(2));
+    assert_eq!(activity.running(), 0);
+}
+
+// A worker that is dropped before it has run (its task was aborted) does not
+// count as running either.
+#[tokio::test]
+async fn a_worker_dropped_before_it_runs_does_not_count_as_running() {
+    let activity = Arc::new(ReportingActivity::default());
+    let worker = activity.worker().run(std::future::pending::<()>());
+    assert_eq!(activity.running(), 1);
+
+    drop(worker);
+    assert_eq!(activity.running(), 0);
+}

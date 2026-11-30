@@ -270,7 +270,7 @@ s3rm is designed to adapt to a wide range of deletion scenarios:
 
 - **Progress bar** — real-time display of objects deleted, bytes reclaimed, and deletion rate (using [indicatif](https://docs.rs/indicatif/latest/indicatif/))
 - **Configurable verbosity** — from silent (`-qq`) to debug (`-vvv`)
-- **JSON logging** (`--json-tracing`, requires `--force`) — structured logs for integration with log aggregation systems
+- **JSON logging** (`--json-tracing`, requires `--force` or `--dry-run`) — structured logs for integration with log aggregation systems
 - **Event callbacks** — receive real-time deletion events via Lua scripts or Rust callbacks
 - **Colored output** — ANSI colors for improved readability (automatically disabled in non-TTY environments)
 
@@ -289,6 +289,8 @@ Example Lua filter script (`my_filter.lua`):
 
 ```lua
 -- Return true to delete the object, false to skip it.
+-- The return value must be a boolean: any other value (e.g. 0 or "false")
+-- is an error that stops the run. nil skips the object.
 -- The 'obj' table has fields: key, size, last_modified, version_id,
 -- e_tag, is_latest, is_delete_marker
 function filter(obj)
@@ -781,6 +783,9 @@ Note: The statically linked binary cannot load C modules.
 ### Lua script error
 
 If a filter callback Lua script raises an error, s3rm will stop the operation and exit with error code `1`.
+The same applies when `filter()` returns anything other than a boolean or `nil`: Lua truthiness is not applied, so
+write `return string.find(obj.key, "%.tmp$") ~= nil` instead of `return string.find(obj.key, "%.tmp$")`.
+Objects selected before the error may already have been deleted (none are with `--dry-run`), so check what was deleted before retrying, and check a new script with `--dry-run` first.
 An event callback Lua script does not stop the operation — just shows a warning message.
 
 ### Size suffixes
@@ -926,7 +931,7 @@ For more information, see `s3rm --help`.
 |--------|---------|-------------|
 | `-v` / `-vv` / `-vvv` | Warn | Increase verbosity level |
 | `-q` / `-qq` | | Decrease verbosity (quiet / silent) |
-| `--json-tracing` | `false` | Output structured JSON logs (requires `--force`) |
+| `--json-tracing` | `false` | Output structured JSON logs (requires `--force` or `--dry-run`) |
 | `--aws-sdk-tracing` | `false` | Include AWS SDK internal traces |
 | `--span-events-tracing` | `false` | Include span open/close events |
 | `--disable-color-tracing` | `false` | Disable colored log output |
@@ -1026,6 +1031,12 @@ Enable structured JSON logs for log aggregation systems (Datadog, Splunk, CloudW
 
 ```bash
 s3rm --json-tracing --force s3://my-bucket/temp/
+```
+
+`--json-tracing` cannot show the confirmation prompt, so it requires `--force` or `--dry-run`:
+
+```bash
+s3rm --json-tracing --dry-run s3://my-bucket/temp/
 ```
 
 ### Quiet mode
@@ -1212,7 +1223,7 @@ A deletion tool has two distinct failure modes: the operator asks for the wrong 
 
 1. **Confirmation prompt** (`src/safety/mod.rs`). The answer must be exactly `yes` after whitespace trimming; `y`, `YES`, `yep`, and an empty line are all rejected and the program prints `Deletion cancelled.` and exits 0. The prompt names the target as `s3://bucket/prefix`, and when no prefix was given it escalates to a highlighted "ALL objects in bucket … will be deleted (no prefix specified)" warning. It also reminds the operator that deletions from non-versioned buckets are unrecoverable and suggests `--dry-run`. The CLI installs its Ctrl+C handler only after the prompt returns, so Ctrl+C at the prompt terminates the process through the default signal handler instead of being swallowed.
 2. **Dry-run is a separate code path, not a flag checked deep inside the deleter.** With `--dry-run` the worker builds a synthetic success result from the buffer and never calls the batch or single deleter (`src/deleter/mod.rs`, `delete_buffered_objects`). Completions are logged with a `[dry-run]` prefix, `--dry-run` conflicts with `--force` at the argument-parser level, and the default log level is raised to Info so the preview is visible. The only S3 calls made are read-only: `ListObjects`/`ListObjectVersions`, `GetBucketVersioning`, and `HeadObject`/`GetObjectTagging` when attribute filters are configured, so the preview matches a real run exactly.
-3. **Non-interactive detection.** When stdin or stdout is not a terminal, or `--json-tracing` is on, a destructive run without `--force` or `--dry-run` fails with exit code 2 before any listing starts. `--json-tracing` additionally `requires = "force"` in clap. A subprocess test pins the exit code and the error text.
+3. **Non-interactive detection.** When stdin or stdout is not a terminal, or `--json-tracing` is on, a destructive run without `--force` or `--dry-run` fails with exit code 2 before any listing starts. `--json-tracing` is additionally rejected by clap unless `--force` or `--dry-run` is given. A subprocess test pins the exit code and the error text.
 4. **`--max-delete` is a hard cap.** Each worker increments a shared `AtomicU64` with `SeqCst` ordering *before* an object is admitted to its delete buffer. The first increment that exceeds the limit flushes only the already-admitted buffer, sets the warning flag, emits a `DELETE_FAILED` event, and cancels the pipeline. Because admission is counted globally before deletion, the cap cannot be overshot regardless of `--worker-size`. One nuance I verified in the code: a worker that had admitted an object but had not yet flushed it exits on cancellation without deleting, so with several workers the final count can land *below* the cap. It can never land above it.
 5. **Express One Zone auto-detection.** A bucket name ending in `--x-s3` forces `batch_size = 1` (with a warning if the operator asked for something else), disables parallel listing, and skips the versioning check that directory buckets do not support. `--allow-parallel-listings-in-express-one-zone` is the explicit opt-out.
 6. **Runtime prerequisite checks that also cover library users** (`DeletionPipeline::check_prerequisites`). Even when `Config` is built by hand and clap validation is bypassed, the pipeline refuses `--keep-latest-only` or `--filter-delete-marker-only` without `--delete-all-versions`, refuses `--if-match` together with `--delete-all-versions`, and refuses the two version-only modes on a bucket that has never been versioned. A versioning-*suspended* bucket is correctly treated as versioned, so `--delete-all-versions` really removes retained versions instead of quietly adding null delete markers.
@@ -1263,13 +1274,13 @@ None of the items below is a way for s3rm to delete objects outside the requeste
 - **Environment variables can flip safety flags.** Clap's `env` support is enabled on `FORCE`, `DRY_RUN`, `DELETE_ALL_VERSIONS`, `MAX_DELETE`, `KEEP_LATEST_ONLY`, `FILTER_DELETE_MARKER_ONLY`, `IF_MATCH`, the `FILTER_*` options, and the `ALLOW_LUA_*` options. `TARGET` was removed in v1.5.0 and a unit test pins that. A stray `FORCE=true` in a CI environment still silently skips the confirmation prompt. Keep automation environments clean of these names.
 - **Prefixes are raw S3 prefixes.** `s3://bucket/logs` matches `logs/`, `logs-old/`, and `logs.txt`. The README states that no trailing slash is added, and the prompt shows the prefix exactly as typed, but the operator has to notice.
 - **Batch fallback with a missing key** (`src/deleter/batch.rs`). When `DeleteObjects` reports a per-object error, the code takes `err.key().unwrap_or("unknown")` and, for retryable codes, retries that key with `DeleteObject`. AWS S3 always populates `Key` in the error element, so this is unreachable in practice, but a malformed response from a non-AWS endpoint would make the tool issue a delete for an object literally named `unknown`. The fallback should be skipped when `Key` is absent. *Update (after v1.7.0): fixed. Batch response entries are now matched against the submitted objects, and the fallback only ever uses the identity of a submitted object (its key, version ID and ETag). An entry only applies to submitted objects with the same key, and an error entry without a usable key only to submitted objects the response does not mention at all, in each case only when the response determines the outcome unambiguously; otherwise the entry is logged and ignored, and the affected objects are reported as failed (`NotReported`) without a retry.*
-- **Supervisor tasks are not joined.** Only the terminator is awaited; each stage's supervisor records `has_error` after the inner task finishes. In theory the pipeline can return before a supervisor has recorded its error. The window is far smaller than the channel-drain and callback work that follows, and the CLI's progress indicator adds up to 50 ms on top, so I consider it theoretical, and it affects reporting only, not what gets deleted.
-- **Cancellation cannot recall an in-flight request.** After Ctrl+C or `--max-delete`, a `DeleteObjects` request that was already sent completes, so up to one batch per worker may still be deleted after the cancel. Buffered but unsent objects are dropped.
+- **Supervisor tasks are not joined.** Only the terminator is awaited; each stage's supervisor records `has_error` after the inner task finishes. In theory the pipeline can return before a supervisor has recorded its error. The window is far smaller than the channel-drain and callback work that follows, and the CLI's progress indicator adds up to 50 ms on top, so I consider it theoretical, and it affects reporting only, not what gets deleted. *Update (after v1.7.2): fixed. `run()` now waits for every stage supervisor before it returns, so a stage failure is always recorded by the time `has_error()` can be read. After a cancellation the wait is bounded: a stage still running 3 seconds later is aborted, or somewhat later while a delete worker is still reporting results or has not yet reached a point where it can stop (see the next item and the one on a second Ctrl+C).*
+- **Cancellation cannot recall an in-flight request.** After Ctrl+C or `--max-delete`, a `DeleteObjects` request that was already sent completes, so up to one batch per worker may still be deleted after the cancel. Buffered but unsent objects are dropped. A worker that has received the response is left to report it, however long the batch takes, unless no delete worker reports anything for 3 seconds (a blocked event callback; the check is shared by the workers, so a stuck worker is waited for as long as another one is still reporting). A request still in flight 3 seconds after the cancel (including one the SDK is retrying) is abandoned: S3 may still carry it out, but its result is not reported. In both of these cases the run is flagged with a warning (`has_warning()`), because its statistics may be incomplete. Cancellation does not set the flag by itself: a cancelled run whose stages all stopped on their own is flagged only if something else set it (exceeding `--max-delete` does, and so does a failed deletion), so do not rely on the flag to detect a cancellation.
 - **Time-of-check to time-of-use.** An object overwritten between listing and deletion is deleted in its new state unless `--if-match` is used, which is opt-in; an object whose listing entry carries no ETag gets no condition.
 - **Parallel-listing concurrency is loosely bounded.** A listing task releases its semaphore permit before spawning sub-prefix tasks and then keeps paging its own prefix without one, so the number of concurrent list requests can exceed `--max-parallel-listings` by the number of paging parents. This affects request rate, not correctness.
 - **Library API notes.** `Config::for_target()` sets `force = true` and performs no CLI-level validation; the runtime prerequisite checks catch the dangerous combinations but not, for example, rate limit versus batch size. The stats channel is unbounded, so a caller that neither reads nor closes it accumulates messages in memory (the doc comment says the pipeline "stalls"; it actually grows). `close_stats_sender()` avoids both.
 - **Listings do not request `EncodingType=url`** (`src/storage/s3/mod.rs`). A key containing characters that are illegal in XML 1.0 makes the list response unparseable, so every run over that prefix aborts, including the run that would delete the offending key. Anyone with `PutObject` on the bucket can create such a key. This is a denial of service against the tool, not an over-deletion, and the fix is to request URL encoding and decode keys before use.
-- **A second Ctrl+C is ignored.** The handler waits for one SIGINT, cancels the token, and exits; tokio keeps the signal registration for the life of the process, so a second Ctrl+C no longer terminates it. If shutdown ever hangs (for example on a stalled network), use SIGTERM or `kill`.
+- **A second Ctrl+C is ignored.** The handler waits for one SIGINT, cancels the token, and exits; tokio keeps the signal registration for the life of the process, so a second Ctrl+C no longer terminates it. Stages that have not stopped 3 seconds after the cancel are aborted (later while a delete worker is still reporting the results of a finished request, as described above, or for up to 3 more seconds if one has not yet reached a point where it can stop), so a stalled network no longer hangs the shutdown; a callback that blocks its thread cannot be aborted, but the run stops waiting for it after a further 3 seconds and drops the completion events it cannot deliver. If the shutdown hangs anyway, use SIGTERM or `kill`.
 - **Access-key masking slices by byte.** The masking helper used in `Debug` output takes the first and last four *bytes* of the key, so a non-ASCII access key would panic at `-vvv` when the config is trace-logged. AWS access keys are ASCII, so this is cosmetic, but it should use character boundaries.
 - **Deliberate escape hatches.** `--allow-lua-unsafe-vm` removes the sandbox entirely, and the Lua timeout hook cannot interrupt a blocking native call once one is allowed.
 - **Storage-layer `expect()`s** on the client `Option` and the listing semaphore panic (exit 101) if their initialisation invariants are ever broken. That is the right failure direction, but it is abnormal termination rather than a clean error.

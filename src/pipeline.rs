@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_channel::Receiver;
-use tokio::task::JoinHandle;
-use tracing::{debug, error, info};
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
+use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-use crate::deleter::ObjectDeleter;
+use crate::deleter::{ObjectDeleter, ReportingActivity};
 use crate::filters::user_defined::UserDefinedFilter;
 use crate::filters::{
     DeleteMarkerOnlyFilter, ExcludeRegexFilter, IncludeRegexFilter, KeepLatestOnlyFilter,
@@ -31,6 +31,48 @@ use crate::terminator::Terminator;
 use crate::types::event_callback::{EventData, EventType};
 use crate::types::token::PipelineCancellationToken;
 use crate::types::{DeletionStatistics, DeletionStats, DeletionStatsReport, S3Object};
+
+/// How long `run()` keeps waiting for the pipeline to wind down after it has
+/// been cancelled, and then how long it waits for the stages it aborts to stop.
+///
+/// Stages that observe the cancellation token stop almost immediately, and a
+/// stage that fails cancels the token just before its error is recorded, so
+/// the first wait only has to cover that hand-off. A stage still running after
+/// it is busy in something that does not observe the token and is aborted. An
+/// aborted stage stops at its next await point, which the second wait covers;
+/// only a stage that does not yield at all (a callback blocking its thread)
+/// outlasts both.
+///
+/// A delete worker that is reporting the results of a deletion it has already
+/// carried out is the exception to the first wait: it is given this long for
+/// each result, not for all of them, and is not stopped in the middle (see
+/// `wait_for_shutdown_grace_period`).
+const STAGE_SHUTDOWN_GRACE_PERIOD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(3)
+};
+
+/// A pipeline stage's own task together with the task that supervises it.
+struct StageSupervisor {
+    /// Waits for the stage task and records its result. Resolves to `true`
+    /// when the stage task was aborted, so it had no result to record.
+    supervisor: JoinHandle<bool>,
+    /// Aborts the stage task. The supervisor is left running, so the result
+    /// of a stage that had already finished is still recorded, and the
+    /// supervisor only finishes once the stage task has really stopped.
+    stage: AbortHandle,
+}
+
+/// Whether every stage had stopped by the time `execute_pipeline` returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagesOutcome {
+    /// Every stage finished or was stopped.
+    Stopped,
+    /// At least one aborted stage had not reached an await point by the stop
+    /// deadline and is still running (a callback that blocks its thread).
+    StillRunning,
+}
 
 /// The core deletion pipeline orchestrator.
 ///
@@ -73,6 +115,14 @@ pub struct DeletionPipeline {
     ready: bool,
     prerequisites_checked: bool,
     deletion_stats_report: Arc<DeletionStatsReport>,
+    /// Handles of the tasks that supervise the lister, filter and deleter
+    /// stages and record their errors. Awaited before the pipeline reports
+    /// its result, so that no stage failure is recorded after `run()` returns.
+    stage_supervisors: Mutex<Vec<StageSupervisor>>,
+    /// Shared with the delete workers, which mark in it when they are
+    /// reporting the results of a deletion. A worker doing so is not aborted
+    /// after a cancellation as long as it keeps making progress.
+    reporting_activity: Arc<ReportingActivity>,
 }
 
 impl DeletionPipeline {
@@ -107,6 +157,8 @@ impl DeletionPipeline {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         }
     }
 
@@ -138,13 +190,27 @@ impl DeletionPipeline {
         }
 
         // Run the pipeline stages
-        self.execute_pipeline().await;
+        let stages = self.execute_pipeline().await;
 
         // Shutdown
         self.shutdown();
 
-        // Fire completion events
-        self.fire_completion_events().await;
+        // Fire completion events. A stage that could not be stopped is most
+        // likely inside the event callback and still holds its lock, which
+        // the completion events need as well: do not wait for it indefinitely.
+        if stages == StagesOutcome::StillRunning {
+            let fired =
+                tokio::time::timeout(STAGE_SHUTDOWN_GRACE_PERIOD, self.fire_completion_events())
+                    .await;
+            if fired.is_err() {
+                warn!(
+                    "the pipeline completion events could not be delivered within {:?},                      because a stage that could not be stopped is still using the event                      callback; the remaining events are dropped.",
+                    STAGE_SHUTDOWN_GRACE_PERIOD
+                );
+            }
+        } else {
+            self.fire_completion_events().await;
+        }
     }
 
     /// Check if any error occurred during the pipeline execution.
@@ -291,8 +357,74 @@ impl DeletionPipeline {
         Ok(())
     }
 
+    /// Wait until the stages still running after a cancellation are to be aborted.
+    ///
+    /// That is `STAGE_SHUTDOWN_GRACE_PERIOD` after the cancellation, with one
+    /// exception. A delete worker that already holds the outcome of a deletion
+    /// reports it object by object (log, statistics, event callback) without
+    /// observing the token, which can take longer than the grace period for a
+    /// large batch and a slow callback. Aborting it would leave objects that
+    /// really were deleted out of the statistics and the event stream.
+    ///
+    /// So when the grace period is over the delete workers are not aborted but
+    /// asked to stop, which each of them does by itself, and only while it is
+    /// not reporting (see `ReportingActivity`). This returns once they have
+    /// all stopped, which is at once unless one of them is reporting. The
+    /// workers still running by then are waited for only as long as there is
+    /// progress:
+    ///
+    /// - reporting workers, until no result has been reported for a whole
+    ///   grace period (a blocked callback);
+    /// - a worker that is not reporting and has not stopped either (it has not
+    ///   reached an await point since it was asked to), until a whole grace
+    ///   period after it was asked to stop. It may be about to report results.
+    async fn wait_for_shutdown_grace_period(&self) {
+        self.cancellation_token.cancelled().await;
+
+        let activity = &self.reporting_activity;
+        let poll_interval = STAGE_SHUTDOWN_GRACE_PERIOD / 20;
+        let earliest_abort = tokio::time::Instant::now() + STAGE_SHUTDOWN_GRACE_PERIOD;
+        let mut last_progress = activity.progress();
+        let mut last_progress_at = tokio::time::Instant::now();
+        let mut stop_requested_at = None;
+
+        loop {
+            // The order matters: see `ReportingActivity::progress`.
+            let reporting = activity.reporting();
+            let running = activity.running();
+            let progress = activity.progress();
+            let now = tokio::time::Instant::now();
+
+            if progress != last_progress {
+                last_progress = progress;
+                last_progress_at = now;
+            }
+
+            if now >= earliest_abort {
+                let stop_requested_at = *stop_requested_at.get_or_insert_with(|| {
+                    activity.request_stop();
+                    now
+                });
+
+                // A worker that is not reporting is given the grace period
+                // from the stop request, as it cannot have acted on it before.
+                let waiting_since = if running > reporting {
+                    last_progress_at.max(stop_requested_at)
+                } else {
+                    last_progress_at
+                };
+                if running == 0 || now.duration_since(waiting_since) >= STAGE_SHUTDOWN_GRACE_PERIOD
+                {
+                    return;
+                }
+            }
+
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+
     /// Execute the pipeline stages: list → filter → delete → terminate.
-    async fn execute_pipeline(&self) {
+    async fn execute_pipeline(&self) -> StagesOutcome {
         // Stage 1: List objects
         let listed_objects = self.list_target();
 
@@ -305,11 +437,132 @@ impl DeletionPipeline {
         // Stage 4: Terminate (drain final output)
         let terminator_handle = self.terminate(deleted_objects);
 
+        let supervisors = std::mem::take(
+            &mut *self
+                .stage_supervisors
+                .lock()
+                .expect("stage supervisor list mutex poisoned"),
+        );
+        let stage_tasks: Vec<AbortHandle> = supervisors.iter().map(|s| s.stage.clone()).collect();
+
+        // The waits below are unbounded only while the pipeline is running
+        // normally. Once it is cancelled, a stage that does not observe the
+        // token while busy (a blocked callback, a stalled S3 request) would
+        // keep `run()` from ever returning, so after a grace period every stage
+        // still running is aborted. Aborting a stage that has already finished
+        // does nothing, so its result is still recorded by its supervisor.
+        let grace_period = self.wait_for_shutdown_grace_period();
+        tokio::pin!(grace_period);
+        let abort_stages = || {
+            for stage_task in &stage_tasks {
+                stage_task.abort();
+            }
+            tokio::time::Instant::now() + STAGE_SHUTDOWN_GRACE_PERIOD
+        };
+        // Set once the stages have been aborted: until when to wait for them.
+        let mut stop_deadline = None;
+
         // Wait for the terminator to finish (all upstream stages complete)
-        if let Err(e) = terminator_handle.await {
+        let mut terminator_handle = terminator_handle;
+        let terminator_result = tokio::select! {
+            biased;
+            join_result = &mut terminator_handle => join_result,
+            _ = &mut grace_period => {
+                stop_deadline = Some(abort_stages());
+                // The terminator only ever waits on its channel, so the abort
+                // takes effect immediately.
+                terminator_handle.abort();
+                terminator_handle.await
+            }
+        };
+        if let Err(e) = terminator_result
+            && !e.is_cancelled()
+        {
             self.has_panic.store(true, Ordering::SeqCst);
             error!("terminator task panicked: {}", e);
             self.record_error(anyhow::anyhow!("terminator task panicked: {}", e));
+        }
+
+        // Wait for every stage supervisor. A stage's output channel closes (which
+        // is what lets the terminator finish) before its supervisor has recorded
+        // the stage's error, so without this wait a failure could be recorded
+        // only after `run()` had already reported success.
+        let mut aborted = 0usize;
+        let mut unresponsive = 0usize;
+
+        for StageSupervisor { mut supervisor, .. } in supervisors {
+            let finished_in_time = if stop_deadline.is_some() {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    join_result = &mut supervisor => Some(join_result),
+                    _ = &mut grace_period => {
+                        stop_deadline = Some(abort_stages());
+                        None
+                    }
+                }
+            };
+
+            // The stages have been aborted. A supervisor finishes as soon as its
+            // stage task has stopped, having recorded the result of a stage that
+            // finished on its own, so waiting for it means that the stage neither
+            // runs nor records anything once `run()` has returned. The exception
+            // is a stage that does not reach an await point before the deadline:
+            // its supervisor is aborted, so nothing is added to the error list
+            // later, but the stage itself runs on until it next yields.
+            let join_result = match (finished_in_time, stop_deadline) {
+                (Some(join_result), _) => join_result,
+                (None, Some(deadline)) => {
+                    match tokio::time::timeout_at(deadline, &mut supervisor).await {
+                        Ok(join_result) => join_result,
+                        Err(_) => {
+                            supervisor.abort();
+                            supervisor.await
+                        }
+                    }
+                }
+                (None, None) => {
+                    unreachable!("the stop deadline is set when the grace period expires")
+                }
+            };
+
+            match join_result {
+                Ok(false) => {}
+                Ok(true) => aborted += 1,
+                Err(e) if e.is_cancelled() => unresponsive += 1,
+                Err(e) => {
+                    self.cancellation_token.cancel();
+                    self.has_panic.store(true, Ordering::SeqCst);
+                    error!("pipeline stage supervisor task panicked: {}", e);
+                    self.record_error(anyhow::anyhow!(
+                        "pipeline stage supervisor task panicked: {}",
+                        e
+                    ));
+                }
+            }
+        }
+
+        if aborted + unresponsive > 0 {
+            // Whatever the aborted stages were doing is not reflected in the
+            // statistics or the events (a DeleteObjects request that was in
+            // flight may still be carried out by S3), so the run must not look
+            // clean to a caller that only checks the flags.
+            self.has_warning.store(true, Ordering::SeqCst);
+            warn!(
+                "{} pipeline stage(s) did not stop within {:?} after the pipeline was \
+                 cancelled and were aborted; their results are discarded, so the \
+                 statistics may be incomplete.",
+                aborted + unresponsive,
+                STAGE_SHUTDOWN_GRACE_PERIOD
+            );
+        }
+        if unresponsive > 0 {
+            warn!(
+                "{} of the aborted stage(s) had still not stopped {:?} later (for example \
+                 a callback that blocks its thread) and may run on until they next yield.",
+                unresponsive, STAGE_SHUTDOWN_GRACE_PERIOD
+            );
         }
 
         // Promote warnings to errors if configured (checked once after all workers complete)
@@ -317,6 +570,12 @@ impl DeletionPipeline {
             self.record_error(anyhow::anyhow!(
                 "warnings promoted to errors (--warn-as-error)"
             ));
+        }
+
+        if unresponsive > 0 {
+            StagesOutcome::StillRunning
+        } else {
+            StagesOutcome::Stopped
         }
     }
 
@@ -418,9 +677,7 @@ impl DeletionPipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
-            let join_result = tokio::spawn(async move { filter.filter().await }).await;
-
+        self.supervise_stage(async move { filter.filter().await }, move |join_result| {
             match join_result {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -446,6 +703,52 @@ impl DeletionPipeline {
         });
     }
 
+    /// Spawn a stage on its own task, plus a supervisor task that hands the
+    /// stage's result to `record_result`, and remember both so that
+    /// `execute_pipeline` can wait for the stage and abort it if it has to.
+    ///
+    /// The stage runs on a task of its own so that a panic in it is caught.
+    /// `record_result` is not called for a stage that was aborted.
+    fn supervise_stage<F, R>(&self, stage: F, record_result: R)
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+        R: FnOnce(Result<F::Output, JoinError>) + Send + 'static,
+    {
+        self.supervise_stoppable_stage(async move { Some(stage.await) }, record_result);
+    }
+
+    /// Like `supervise_stage`, for a stage that can also stop by itself when
+    /// asked to, without a result: it then resolves to `None`, and is treated
+    /// exactly like a stage that was aborted.
+    fn supervise_stoppable_stage<F, T, R>(&self, stage: F, record_result: R)
+    where
+        F: Future<Output = Option<T>> + Send + 'static,
+        T: Send + 'static,
+        R: FnOnce(Result<T, JoinError>) + Send + 'static,
+    {
+        let stage_task = tokio::spawn(stage);
+        let stage = stage_task.abort_handle();
+        let supervisor = tokio::spawn(async move {
+            match stage_task.await {
+                Ok(None) => true,
+                Err(e) if e.is_cancelled() => true,
+                Ok(Some(output)) => {
+                    record_result(Ok(output));
+                    false
+                }
+                Err(e) => {
+                    record_result(Err(e));
+                    false
+                }
+            }
+        });
+        self.stage_supervisors
+            .lock()
+            .expect("stage supervisor list mutex poisoned")
+            .push(StageSupervisor { supervisor, stage });
+    }
+
     // -----------------------------------------------------------------------
     // Pipeline stages
     // -----------------------------------------------------------------------
@@ -460,11 +763,10 @@ impl DeletionPipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
-            let lister = ObjectLister::new(stage);
-            let join_result = tokio::spawn(async move { lister.list_target(max_keys).await }).await;
-
-            match join_result {
+        let lister = ObjectLister::new(stage);
+        self.supervise_stage(
+            async move { lister.list_target(max_keys).await },
+            move |join_result| match join_result {
                 Ok(Ok(())) => {
                     debug!("object lister completed successfully.");
                 }
@@ -487,8 +789,8 @@ impl DeletionPipeline {
                         .expect("error list mutex poisoned")
                         .push_back(anyhow::anyhow!("object lister task panicked: {}", e));
                 }
-            }
-        });
+            },
+        );
 
         receiver
     }
@@ -588,10 +890,8 @@ impl DeletionPipeline {
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
-                let filter = UserDefinedFilter::new(stage);
-                let join_result = tokio::spawn(async move { filter.filter().await }).await;
-
+            let filter = UserDefinedFilter::new(stage);
+            self.supervise_stage(async move { filter.filter().await }, move |join_result| {
                 match join_result {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
@@ -638,22 +938,26 @@ impl DeletionPipeline {
                 self.has_warning.clone(),
             );
 
+            let worker_activity = self.reporting_activity.worker();
             let mut object_deleter = ObjectDeleter::new(
                 stage,
                 worker_index,
                 self.deletion_stats_report.clone(),
                 delete_counter.clone(),
-            );
+            )
+            .with_reporting_activity(worker_activity.clone());
 
             let has_error = self.has_error.clone();
             let has_panic = self.has_panic.clone();
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
-                let join_result = tokio::spawn(async move { object_deleter.delete().await }).await;
-
-                match join_result {
+            // The worker stops by itself when it is asked to after a
+            // cancellation, so that it is never stopped while it is reporting
+            // the results of a deletion.
+            self.supervise_stoppable_stage(
+                worker_activity.run(async move { object_deleter.delete().await }),
+                move |join_result| match join_result {
                     Ok(Ok(())) => {
                         debug!(worker_index, "delete worker completed successfully.");
                     }
@@ -681,8 +985,8 @@ impl DeletionPipeline {
                             .unwrap()
                             .push_back(anyhow::anyhow!("delete worker panicked: {}", e));
                     }
-                }
-            });
+                },
+            );
         }
 
         // Drop the cloned sender so the channel closes when all workers finish
@@ -741,6 +1045,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         let (input_sender, input_receiver) = async_channel::bounded::<S3Object>(10);
@@ -788,6 +1094,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         let (shared_sender, shared_receiver) = async_channel::bounded::<S3Object>(10);
@@ -852,6 +1160,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         assert!(!pipeline.has_error());
@@ -881,6 +1191,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.record_error(anyhow::anyhow!("test error"));
@@ -916,6 +1228,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         let stats = pipeline.get_deletion_stats();
@@ -950,6 +1264,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         // Create a stage and verify cancellation propagates
@@ -1118,6 +1434,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1164,6 +1482,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1206,6 +1526,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1273,6 +1595,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1343,6 +1667,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1396,6 +1722,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1447,6 +1775,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1487,6 +1817,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1526,6 +1858,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1562,6 +1896,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         // Pipeline should succeed — the flag is silently cleared (Requirement 5.6)
@@ -1600,6 +1936,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         // Should error: keep_latest_only requires delete_all_versions
@@ -1643,6 +1981,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         let result = pipeline.check_prerequisites().await;
@@ -1685,6 +2025,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         // Should error: delete_marker_only requires delete_all_versions
@@ -1729,6 +2071,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         // Should error: non-versioned bucket + delete_marker_only
@@ -1790,6 +2134,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1882,6 +2228,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -1996,6 +2344,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2207,6 +2557,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2348,6 +2700,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2412,6 +2766,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2628,6 +2984,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2707,6 +3065,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2778,6 +3138,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -2835,6 +3197,8 @@ mod tests {
                     ready: true,
                     prerequisites_checked: false,
                     deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+                    stage_supervisors: Mutex::new(Vec::new()),
+                    reporting_activity: Arc::default(),
                 };
 
                 pipeline.run().await;
@@ -2875,6 +3239,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         assert!(!pipeline.has_panic());
@@ -2903,6 +3269,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         assert!(!pipeline.has_panic());
@@ -2932,6 +3300,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         let receiver = pipeline.get_stats_receiver();
@@ -2969,6 +3339,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         assert!(pipeline.get_error_messages().is_none());
@@ -2996,6 +3368,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.record_error(anyhow::anyhow!("first error"));
@@ -3061,6 +3435,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false, // Force prerequisites check
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3143,6 +3519,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3209,6 +3587,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3274,6 +3654,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3338,6 +3720,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3402,6 +3786,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3482,6 +3868,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3660,6 +4048,8 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -3808,6 +4198,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.spawn_filter(Box::new(ErrorFilter));
@@ -3860,6 +4252,8 @@ mod tests {
             ready: true,
             prerequisites_checked: false,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.spawn_filter(Box::new(PanickingFilter));
@@ -3945,6 +4339,8 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -4158,6 +4554,760 @@ mod tests {
         }
     }
 
+    // A stage's error is recorded by its supervisor task, which runs after the
+    // stage has closed its output channel. `run()` must wait for the supervisors,
+    // otherwise it can return (and report success) before the error is recorded.
+    // The real window is a scheduling race, so this test widens it: a supervisor
+    // that records its error late must still be seen by the time `run()` returns.
+    #[tokio::test]
+    async fn run_waits_for_stage_supervisors_before_reporting() {
+        init_dummy_tracing_subscriber();
+
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage: Storage = Box::new(ListingMockStorage {
+            objects: vec![],
+            stats_sender,
+            has_warning: has_warning.clone(),
+        });
+
+        let recorded_events: Arc<Mutex<Vec<EventData>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut config = create_test_config();
+        config.force = true;
+        config.event_manager.register_callback(
+            crate::types::event_callback::EventType::ALL_EVENTS,
+            RecordingEventCallback {
+                events: recorded_events.clone(),
+            },
+            false,
+        );
+
+        let pipeline_has_error = Arc::new(AtomicBool::new(false));
+        let pipeline_errors = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut pipeline = DeletionPipeline {
+            config,
+            target: storage,
+            cancellation_token: create_pipeline_cancellation_token(),
+            stats_receiver,
+            has_error: pipeline_has_error.clone(),
+            has_panic: Arc::new(AtomicBool::new(false)),
+            has_warning,
+            errors: pipeline_errors.clone(),
+            ready: true,
+            prerequisites_checked: true,
+            deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
+        };
+
+        // Stands in for a stage supervisor that is scheduled late: the stages
+        // (an empty listing) and the terminator finish long before it records.
+        pipeline.supervise_stage(
+            tokio::time::sleep(std::time::Duration::from_millis(200)),
+            move |_| {
+                pipeline_has_error.store(true, Ordering::SeqCst);
+                pipeline_errors
+                    .lock()
+                    .unwrap()
+                    .push_back(anyhow::anyhow!("late stage error"));
+            },
+        );
+
+        pipeline.run().await;
+
+        assert!(
+            pipeline.has_error(),
+            "run() returned before a stage supervisor recorded its error"
+        );
+        assert!(
+            pipeline.stage_supervisors.lock().unwrap().is_empty(),
+            "every stage supervisor must have been awaited"
+        );
+        assert!(
+            recorded_events.lock().unwrap().iter().any(|e| {
+                e.event_type
+                    .contains(crate::types::event_callback::EventType::PIPELINE_ERROR)
+            }),
+            "PIPELINE_ERROR must fire for an error recorded by a late supervisor"
+        );
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["late stage error".to_string()]
+        );
+    }
+
+    // A stage that does not observe the cancellation token while it is busy
+    // (a blocked user-defined filter callback, a stalled listing request) keeps
+    // its supervisor alive. Once the pipeline is cancelled, `run()` must give up
+    // on such a supervisor after the grace period instead of waiting forever.
+    #[tokio::test]
+    async fn run_returns_after_cancellation_when_a_stage_supervisor_is_stuck() {
+        init_dummy_tracing_subscriber();
+
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage: Storage = Box::new(ListingMockStorage {
+            objects: vec![],
+            stats_sender,
+            has_warning: has_warning.clone(),
+        });
+
+        let mut config = create_test_config();
+        config.force = true;
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let pipeline_has_error = Arc::new(AtomicBool::new(false));
+        let pipeline_errors = Arc::new(Mutex::new(VecDeque::new()));
+
+        let mut pipeline = DeletionPipeline {
+            config,
+            target: storage,
+            cancellation_token: cancellation_token.clone(),
+            stats_receiver,
+            has_error: pipeline_has_error.clone(),
+            has_panic: Arc::new(AtomicBool::new(false)),
+            has_warning,
+            errors: pipeline_errors.clone(),
+            ready: true,
+            prerequisites_checked: true,
+            deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
+        };
+
+        // Stands in for a stage that never notices the cancellation.
+        let stuck_stopped = Arc::new(AtomicBool::new(false));
+        let stuck_guard = SetOnDrop(stuck_stopped.clone());
+        pipeline.supervise_stage(
+            async move {
+                let _guard = stuck_guard;
+                std::future::pending::<()>().await
+            },
+            |_| panic!("an aborted stage has no result to record"),
+        );
+
+        // Stands in for a stage that fails only after the grace period (e.g. a
+        // listing request that was in retry backoff when the run was cancelled).
+        // Its error must not appear after `run()` has returned.
+        let late_has_error = pipeline_has_error.clone();
+        let late_errors = pipeline_errors.clone();
+        let late_stage_finished = Arc::new(AtomicBool::new(false));
+        let late_stage_finished_in_task = late_stage_finished.clone();
+        pipeline.supervise_stage(
+            async move {
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 3).await;
+                late_stage_finished_in_task.store(true, Ordering::SeqCst);
+            },
+            move |_| {
+                late_has_error.store(true, Ordering::SeqCst);
+                late_errors
+                    .lock()
+                    .unwrap()
+                    .push_back(anyhow::anyhow!("stage error after the grace period"));
+            },
+        );
+
+        // A stage that fails the pipeline: the token is cancelled first and the
+        // error is recorded afterwards, as the real stages do. It is registered
+        // after the stuck one, so its error is only seen if `run()` keeps
+        // collecting finished supervisors once the grace period has started.
+        let failing_token = cancellation_token.clone();
+        pipeline.supervise_stage(
+            async move {
+                failing_token.cancel();
+                tokio::task::yield_now().await;
+            },
+            move |_| {
+                pipeline_has_error.store(true, Ordering::SeqCst);
+                pipeline_errors
+                    .lock()
+                    .unwrap()
+                    .push_back(anyhow::anyhow!("stage error that cancelled the pipeline"));
+            },
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must not wait forever for a stage that ignores cancellation");
+
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["stage error that cancelled the pipeline".to_string()],
+            "the error that cancelled the pipeline must still be reported"
+        );
+        assert!(
+            !pipeline.has_panic(),
+            "an aborted supervisor is not a panic"
+        );
+        assert!(
+            stuck_stopped.load(Ordering::SeqCst),
+            "a stage still running after the grace period must be aborted"
+        );
+
+        // Nothing may be recorded once `run()` has returned, and the stage task
+        // of an aborted supervisor must have been stopped with it.
+        tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 5).await;
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["stage error that cancelled the pipeline".to_string()],
+            "an aborted stage recorded an error after run() returned"
+        );
+        assert!(
+            !late_stage_finished.load(Ordering::SeqCst),
+            "an aborted stage kept running"
+        );
+    }
+
+    /// Sets its flag when dropped: tells a test that a stage's future is gone.
+    struct SetOnDrop(Arc<AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A pipeline over `ListingMockStorage` whose prerequisites are already checked.
+    fn create_supervision_test_pipeline(
+        objects: Vec<S3Object>,
+        config: Config,
+        cancellation_token: PipelineCancellationToken,
+    ) -> DeletionPipeline {
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage: Storage = Box::new(ListingMockStorage {
+            objects,
+            stats_sender,
+            has_warning: has_warning.clone(),
+        });
+
+        DeletionPipeline {
+            config,
+            target: storage,
+            cancellation_token,
+            stats_receiver,
+            has_error: Arc::new(AtomicBool::new(false)),
+            has_panic: Arc::new(AtomicBool::new(false)),
+            has_warning,
+            errors: Arc::new(Mutex::new(VecDeque::new())),
+            ready: true,
+            prerequisites_checked: true,
+            deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
+        }
+    }
+
+    // An aborted stage only stops at its next await point. A stage that is in a
+    // synchronous section when the grace period expires (a filter callback doing
+    // CPU work) must be waited for, otherwise it carries on after `run()` has
+    // returned and fires events or sends stats after PIPELINE_END.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_waits_for_an_aborted_stage_to_stop() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline =
+            create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        let stage_stopped = Arc::new(AtomicBool::new(false));
+        let stage_guard = SetOnDrop(stage_stopped.clone());
+        let ran_past_await_point = Arc::new(AtomicBool::new(false));
+        let ran_past_await_point_in_stage = ran_past_await_point.clone();
+        let probe_aborted = Arc::new(AtomicBool::new(false));
+        let probe_aborted_in_stage = probe_aborted.clone();
+        pipeline.supervise_stage(
+            async move {
+                let _guard = stage_guard;
+                cancellation_token.cancel();
+                // Busy, without yielding, until after the stage has been
+                // aborted, and then for a little longer, during which `run()`
+                // has to wait. That must end before `run()` gives up on the
+                // stage, a whole grace period after the abort, so it is kept
+                // short: just long enough for a `run()` that does not wait to
+                // return first.
+                while !probe_aborted_in_stage.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(STAGE_SHUTDOWN_GRACE_PERIOD / 10);
+                tokio::task::yield_now().await;
+                ran_past_await_point_in_stage.store(true, Ordering::SeqCst);
+            },
+            |_| panic!("an aborted stage has no result to record"),
+        );
+
+        // Tells the stage above that it has been aborted, without relying on
+        // the clock: the stages are aborted in the order they were added, and
+        // this one, which is parked, is dropped as soon as it is aborted.
+        let probe_guard = SetOnDrop(probe_aborted);
+        pipeline.supervise_stage(
+            async move {
+                let _guard = probe_guard;
+                std::future::pending::<()>().await
+            },
+            |_| panic!("an aborted stage has no result to record"),
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must return once the aborted stage has stopped");
+
+        assert!(
+            stage_stopped.load(Ordering::SeqCst),
+            "run() returned while an aborted stage was still running"
+        );
+        assert!(
+            !ran_past_await_point.load(Ordering::SeqCst),
+            "an aborted stage must stop at its next await point"
+        );
+        assert!(!pipeline.has_error());
+        assert!(!pipeline.has_panic());
+    }
+
+    // The stage that outlasts the grace period may fail (or finish) on its own
+    // before it is aborted. Its result must then be recorded as usual instead
+    // of being discarded along with the stages that really are stuck.
+    //
+    // The clock is paused, so the stage's timer and the grace period expire in
+    // that order however late the tasks are scheduled.
+    #[tokio::test(start_paused = true)]
+    async fn run_records_the_error_of_a_stage_that_finishes_before_it_is_aborted() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline =
+            create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        // Keeps `run()` waiting until the grace period expires.
+        pipeline.supervise_stage(std::future::pending::<()>(), |_| {
+            panic!("an aborted stage has no result to record")
+        });
+
+        // Fails just before the grace period expires, without observing the
+        // cancellation: `run()` gets to it only after the stages are aborted.
+        let has_error = pipeline.has_error.clone();
+        let errors = pipeline.errors.clone();
+        pipeline.supervise_stage(
+            async move {
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD / 2).await;
+                anyhow::anyhow!("listing failed during shutdown")
+            },
+            move |join_result| {
+                has_error.store(true, Ordering::SeqCst);
+                errors.lock().unwrap().push_back(join_result.unwrap());
+            },
+        );
+
+        cancellation_token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must not wait forever for a stage that ignores cancellation");
+
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["listing failed during shutdown".to_string()]
+        );
+    }
+
+    /// Event callback that never returns from a `DELETE_COMPLETE` event.
+    struct StuckOnDeleteEventCallback {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl crate::types::event_callback::EventCallback for StuckOnDeleteEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            if event_data
+                .event_type
+                .contains(crate::types::event_callback::EventType::DELETE_COMPLETE)
+            {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    // A delete worker does not observe the cancellation token while it is
+    // processing an object. One stuck there (a stalled S3 request, a blocked
+    // event callback) never lets the terminator finish, so the grace period
+    // has to cover the wait for the terminator as well.
+    #[tokio::test]
+    async fn run_returns_after_cancellation_when_a_delete_worker_is_stuck() {
+        init_dummy_tracing_subscriber();
+
+        let objects = vec![S3Object::NotVersioning(
+            Object::builder()
+                .key("stuck.txt")
+                .size(1)
+                .last_modified(DateTime::from_secs(0))
+                .build(),
+        )];
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mut config = create_test_config();
+        config.force = true;
+        config.batch_size = 1;
+        config.event_manager.register_callback(
+            crate::types::event_callback::EventType::DELETE_COMPLETE,
+            StuckOnDeleteEventCallback {
+                entered: entered.clone(),
+            },
+            false,
+        );
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline =
+            create_supervision_test_pipeline(objects, config, cancellation_token.clone());
+
+        let canceller = tokio::spawn(async move {
+            entered.notified().await;
+            cancellation_token.cancel();
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must not wait forever for a stuck delete worker");
+        canceller.await.unwrap();
+
+        assert!(!pipeline.has_error(), "an aborted stage is not an error");
+        assert!(!pipeline.has_panic(), "an aborted stage is not a panic");
+        assert!(
+            pipeline.has_warning(),
+            "a run whose stages were aborted must not be reported as clean"
+        );
+    }
+
+    // With --warn-as-error the warning for an aborted stage becomes an error,
+    // like any other warning.
+    #[tokio::test]
+    async fn an_aborted_stage_is_an_error_with_warn_as_error() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        config.warn_as_error = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline =
+            create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        pipeline.supervise_stage(std::future::pending::<()>(), |_| {
+            panic!("an aborted stage has no result to record")
+        });
+
+        cancellation_token.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must not wait forever for a stage that ignores cancellation");
+
+        assert!(pipeline.has_warning());
+        assert_eq!(
+            pipeline.get_error_messages().unwrap(),
+            vec!["warnings promoted to errors (--warn-as-error)".to_string()]
+        );
+    }
+
+    fn create_objects_to_delete(count: usize) -> Vec<S3Object> {
+        (0..count)
+            .map(|i| {
+                S3Object::NotVersioning(
+                    Object::builder()
+                        .key(format!("object-{i}.txt"))
+                        .size(1)
+                        .last_modified(DateTime::from_secs(0))
+                        .build(),
+                )
+            })
+            .collect()
+    }
+
+    /// Event callback that takes a while over every `DELETE_COMPLETE` event.
+    struct SlowDeleteEventCallback {
+        entered: Arc<tokio::sync::Notify>,
+        delay: std::time::Duration,
+        events: Arc<Mutex<Vec<EventData>>>,
+    }
+
+    #[async_trait]
+    impl crate::types::event_callback::EventCallback for SlowDeleteEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            if event_data
+                .event_type
+                .contains(crate::types::event_callback::EventType::DELETE_COMPLETE)
+            {
+                self.entered.notify_one();
+                tokio::time::sleep(self.delay).await;
+            }
+            self.events.lock().unwrap().push(event_data);
+        }
+    }
+
+    // A delete worker that already holds the response of a DeleteObjects
+    // request reports it object by object. With a slow event callback that
+    // outlasts the grace period, and the objects are gone by then: the worker
+    // must be left to finish, otherwise deleted objects go unreported.
+    #[tokio::test]
+    async fn run_lets_a_delete_worker_finish_reporting_after_cancellation() {
+        init_dummy_tracing_subscriber();
+
+        const OBJECT_COUNT: usize = 40;
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let recorded_events: Arc<Mutex<Vec<EventData>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut config = create_test_config();
+        config.force = true;
+        config.worker_size = 1;
+        config.batch_size = OBJECT_COUNT as u16;
+        config.event_manager.register_callback(
+            crate::types::event_callback::EventType::ALL_EVENTS,
+            SlowDeleteEventCallback {
+                entered: entered.clone(),
+                // Well within the grace period for one event, four times the
+                // grace period for the whole batch.
+                delay: STAGE_SHUTDOWN_GRACE_PERIOD / 10,
+                events: recorded_events.clone(),
+            },
+            false,
+        );
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline = create_supervision_test_pipeline(
+            create_objects_to_delete(OBJECT_COUNT),
+            config,
+            cancellation_token.clone(),
+        );
+
+        // Cancel as soon as the worker starts reporting the batch.
+        let canceller = tokio::spawn(async move {
+            entered.notified().await;
+            cancellation_token.cancel();
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .expect("run() must return once the worker has reported the batch");
+        canceller.await.unwrap();
+
+        assert_eq!(
+            pipeline.get_deletion_stats().stats_deleted_objects,
+            OBJECT_COUNT as u64,
+            "deleted objects are missing from the statistics"
+        );
+        let delete_complete_events = recorded_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.event_type
+                    .contains(crate::types::event_callback::EventType::DELETE_COMPLETE)
+            })
+            .count();
+        assert_eq!(
+            delete_complete_events, OBJECT_COUNT,
+            "deleted objects are missing from the event stream"
+        );
+        assert!(!pipeline.has_warning(), "no stage had to be aborted");
+        assert!(!pipeline.has_error());
+    }
+
+    // The outcome of a deletion can arrive late in the grace period (a slow
+    // DeleteObjects response), with a callback that then takes a while over
+    // the first result. Nothing has been reported since the cancellation at
+    // that point, which must not make the worker look stuck.
+    #[tokio::test]
+    async fn a_delete_worker_that_starts_reporting_late_is_not_taken_for_stuck() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let pipeline = create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        let reported = Arc::new(AtomicBool::new(false));
+        let worker_activity = pipeline.reporting_activity.worker();
+        let worker = {
+            let worker_activity = worker_activity.clone();
+            let reported = reported.clone();
+            tokio::spawn(worker_activity.clone().run(async move {
+                // The deletion itself, which ends shortly before the grace
+                // period does.
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 8 / 10).await;
+
+                let reporting = worker_activity.begin();
+                // The first result, which is reported after the grace period
+                // has ended.
+                tokio::time::sleep(STAGE_SHUTDOWN_GRACE_PERIOD * 6 / 10).await;
+                worker_activity.record_progress();
+                reported.store(true, Ordering::SeqCst);
+                drop(reporting);
+            }))
+        };
+
+        cancellation_token.cancel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            pipeline.wait_for_shutdown_grace_period(),
+        )
+        .await
+        .expect("the wait must end once the worker has finished");
+
+        assert!(
+            reported.load(Ordering::SeqCst),
+            "the stages were to be aborted while a delete worker was reporting"
+        );
+        assert_eq!(worker.await.unwrap(), Some(()));
+    }
+
+    // A delete worker that is not reporting is asked to stop when the grace
+    // period is over, and the wait ends as soon as it has.
+    //
+    // The clock is paused, so the time measured below is the time the wait
+    // itself took, without any delay in scheduling this test.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_worker_that_is_not_reporting_is_stopped_after_the_grace_period() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = create_test_config();
+        config.force = true;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let pipeline = create_supervision_test_pipeline(vec![], config, cancellation_token.clone());
+
+        let worker = tokio::spawn(
+            pipeline
+                .reporting_activity
+                .worker()
+                .run(std::future::pending::<()>()),
+        );
+
+        cancellation_token.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            pipeline.wait_for_shutdown_grace_period(),
+        )
+        .await
+        .expect("the wait must end once the worker has stopped");
+        let waited = started.elapsed();
+
+        assert!(waited >= STAGE_SHUTDOWN_GRACE_PERIOD);
+        assert!(
+            waited < STAGE_SHUTDOWN_GRACE_PERIOD * 2,
+            "a worker that stopped when asked to was waited for like a stuck one"
+        );
+        assert_eq!(worker.await.unwrap(), None);
+    }
+
+    /// Lets a test hold a thread inside a callback until it says otherwise.
+    #[derive(Default)]
+    struct Gate {
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn wait_until_open(&self) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    /// Event callback that cancels the pipeline and then blocks its thread in
+    /// a `DELETE_COMPLETE` event until the gate is opened. Records the events
+    /// it returns from.
+    ///
+    /// It cancels the pipeline itself: a task woken from here to do it could
+    /// be queued behind this very thread and never run.
+    struct BlockingDeleteEventCallback {
+        cancellation_token: PipelineCancellationToken,
+        gate: Arc<Gate>,
+        events: Arc<Mutex<Vec<EventData>>>,
+    }
+
+    #[async_trait]
+    impl crate::types::event_callback::EventCallback for BlockingDeleteEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            if event_data
+                .event_type
+                .contains(crate::types::event_callback::EventType::DELETE_COMPLETE)
+            {
+                self.cancellation_token.cancel();
+                self.gate.wait_until_open();
+            }
+            self.events.lock().unwrap().push(event_data);
+        }
+    }
+
+    // A callback that blocks its thread cannot be interrupted, and the worker
+    // calling it keeps the event callback locked. The completion events need
+    // the same lock, so `run()` must give up on them instead of waiting for
+    // the callback to return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn run_returns_when_a_blocked_event_callback_holds_the_callback_lock() {
+        init_dummy_tracing_subscriber();
+
+        let gate = Arc::new(Gate::default());
+        let recorded_events: Arc<Mutex<Vec<EventData>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut config = create_test_config();
+        config.force = true;
+        config.worker_size = 1;
+        config.batch_size = 1;
+        config.event_manager.register_callback(
+            crate::types::event_callback::EventType::ALL_EVENTS,
+            BlockingDeleteEventCallback {
+                cancellation_token: cancellation_token.clone(),
+                gate: gate.clone(),
+                events: recorded_events.clone(),
+            },
+            false,
+        );
+
+        let mut pipeline = create_supervision_test_pipeline(
+            create_objects_to_delete(1),
+            config,
+            cancellation_token,
+        );
+
+        // The callback stays blocked until after `run()` has returned.
+        let returned = tokio::time::timeout(std::time::Duration::from_secs(30), pipeline.run())
+            .await
+            .is_ok();
+        let events_at_return: Vec<_> = recorded_events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.event_type)
+            .collect();
+        gate.open();
+
+        assert!(
+            returned,
+            "run() waited for an event callback that blocks its thread"
+        );
+        assert_eq!(
+            events_at_return,
+            vec![crate::types::event_callback::EventType::PIPELINE_START],
+            "no completion event can be delivered while the callback is blocked"
+        );
+        assert!(
+            pipeline.has_warning(),
+            "a run with a stage that could not be stopped must not be reported as clean"
+        );
+        assert!(!pipeline.has_error());
+        assert!(!pipeline.has_panic());
+    }
+
     #[tokio::test]
     async fn delete_worker_error_sets_has_error() {
         init_dummy_tracing_subscriber();
@@ -4198,6 +5348,8 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;
@@ -4255,6 +5407,8 @@ mod tests {
             ready: true,
             prerequisites_checked: true,
             deletion_stats_report: Arc::new(DeletionStatsReport::new()),
+            stage_supervisors: Mutex::new(Vec::new()),
+            reporting_activity: Arc::default(),
         };
 
         pipeline.run().await;

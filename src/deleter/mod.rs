@@ -9,8 +9,10 @@
 //! (HeadObject / GetObjectTagging).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
@@ -107,6 +109,166 @@ pub struct ObjectDeleter {
     buffer: Vec<S3Object>,
     /// Effective batch size (min of config.batch_size and MAX_BATCH_SIZE).
     effective_batch_size: usize,
+    /// Tells the pipeline when this worker is reporting the results of a
+    /// deletion, so that a shutdown does not stop it in the middle.
+    reporting_activity: Arc<WorkerActivity>,
+}
+
+/// Tracks the delete workers of a pipeline, and which of them are reporting
+/// the results of a deletion they have already carried out (log lines,
+/// statistics, events).
+///
+/// A worker in that section does not observe the cancellation token, and must
+/// not be stopped either: the objects are gone, so cutting the report short
+/// leaves them missing from the statistics and the event stream.
+///
+/// The pipeline therefore does not abort a delete worker's task outright after
+/// a cancellation. It asks the workers to stop ([`Self::request_stop`]), and
+/// each worker acts on that itself, between two polls and only while it is not
+/// reporting (see [`WorkerActivity::run`]). Whether a worker is reporting is
+/// decided on the worker's own task, so it cannot change between the check and
+/// the stop. The task is only aborted once the worker has made no progress for
+/// a whole grace period.
+#[derive(Debug, Default)]
+pub(crate) struct ReportingActivity {
+    /// Number of workers that have not finished or been stopped yet.
+    running: AtomicUsize,
+    /// Number of workers currently reporting results.
+    reporting: AtomicUsize,
+    /// Counts the steps taken while reporting: a report started, a result
+    /// reported, a report finished.
+    progress: AtomicU64,
+    /// Cancelled to ask the workers to stop.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl ReportingActivity {
+    /// Number of workers that have not finished or been stopped yet.
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Number of workers that are reporting results right now.
+    pub(crate) fn reporting(&self) -> usize {
+        self.reporting.load(Ordering::SeqCst)
+    }
+
+    /// Changes whenever a worker starts a report, reports a result or finishes
+    /// a report. Only its changes are meaningful: a value that stays the same
+    /// means that no worker is getting on with a report.
+    ///
+    /// Read it after [`Self::reporting`]: a worker counts its step before it
+    /// shows up as reporting, so a worker seen reporting is never mistaken for
+    /// one that has made no progress since before it started.
+    pub(crate) fn progress(&self) -> u64 {
+        self.progress.load(Ordering::SeqCst)
+    }
+
+    /// Ask every worker to stop as soon as it is not reporting results.
+    pub(crate) fn request_stop(&self) {
+        self.stop.cancel();
+    }
+
+    /// Register a delete worker. It counts as running until the future
+    /// returned by [`WorkerActivity::run`] has completed or been dropped.
+    pub(crate) fn worker(self: &Arc<Self>) -> Arc<WorkerActivity> {
+        Arc::new(WorkerActivity {
+            shared: self.clone(),
+            reporting: AtomicBool::new(false),
+        })
+    }
+}
+
+/// One delete worker's share of a [`ReportingActivity`].
+#[derive(Debug, Default)]
+pub(crate) struct WorkerActivity {
+    shared: Arc<ReportingActivity>,
+    /// Whether this worker is reporting results right now.
+    reporting: AtomicBool,
+}
+
+impl WorkerActivity {
+    /// Run `worker` until it completes or is stopped by
+    /// [`ReportingActivity::request_stop`], in which case `None` is returned.
+    ///
+    /// A stop request takes effect between two polls of `worker`, and only
+    /// when the worker is not reporting results at that point. A worker that
+    /// is reporting carries on, and is stopped once it has finished the report
+    /// and next waits for something.
+    pub(crate) fn run<F>(self: Arc<Self>, worker: F) -> impl Future<Output = Option<F::Output>>
+    where
+        F: Future,
+    {
+        self.shared.running.fetch_add(1, Ordering::SeqCst);
+        let running = RunningGuard(self.shared.clone());
+
+        async move {
+            let _running = running;
+            let stop = self.shared.stop.clone();
+            let stop_requested = stop.cancelled();
+            tokio::pin!(worker, stop_requested);
+
+            std::future::poll_fn(|cx| {
+                let must_stop = || stop.is_cancelled() && !self.reporting.load(Ordering::SeqCst);
+
+                if must_stop() {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(output) = worker.as_mut().poll(cx) {
+                    return Poll::Ready(Some(output));
+                }
+                // The worker is waiting for something. Stop it if that was
+                // asked for in the meantime (or earlier, while it was
+                // reporting), and otherwise make sure to be woken when it is.
+                if !stop.is_cancelled() && stop_requested.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                if must_stop() {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        }
+    }
+
+    /// Mark the worker as reporting until the returned guard is dropped.
+    pub(crate) fn begin(self: &Arc<Self>) -> ReportingGuard {
+        // The step is counted first: see `ReportingActivity::progress`.
+        self.record_progress();
+        self.reporting.store(true, Ordering::SeqCst);
+        self.shared.reporting.fetch_add(1, Ordering::SeqCst);
+        ReportingGuard(self.clone())
+    }
+
+    /// Count one reported result.
+    pub(crate) fn record_progress(&self) {
+        self.shared.progress.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a worker as reporting results. Dropped when the worker has finished
+/// reporting, and also when its task is aborted while doing so.
+pub(crate) struct ReportingGuard(Arc<WorkerActivity>);
+
+impl Drop for ReportingGuard {
+    fn drop(&mut self) {
+        // Finishing a report is a step too, so that a worker that has just
+        // finished one is not taken for a worker that is stuck.
+        self.0.record_progress();
+        self.0.shared.reporting.fetch_sub(1, Ordering::SeqCst);
+        self.0.reporting.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Counts a worker as running until it is dropped.
+struct RunningGuard(Arc<ReportingActivity>);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl ObjectDeleter {
@@ -118,6 +280,7 @@ impl ObjectDeleter {
     ) -> Self {
         // Clone the target storage for the deleter backend.
         let target_storage = base.target.clone();
+        let cancellation_token = base.cancellation_token.clone();
 
         let effective_batch_size = if base.config.batch_size <= 1 {
             1
@@ -128,7 +291,7 @@ impl ObjectDeleter {
         let deleter: Box<dyn Deleter> = if base.config.batch_size <= 1 {
             Box::new(SingleDeleter::new(target_storage))
         } else {
-            Box::new(BatchDeleter::new(target_storage))
+            Box::new(BatchDeleter::new(target_storage).with_cancellation_token(cancellation_token))
         };
 
         Self {
@@ -139,7 +302,18 @@ impl ObjectDeleter {
             deleter,
             buffer: Vec::with_capacity(effective_batch_size),
             effective_batch_size,
+            reporting_activity: Arc::default(),
         }
+    }
+
+    /// Share the record of result reporting with the pipeline, which reads it
+    /// to decide when a worker can be stopped after a cancellation.
+    pub(crate) fn with_reporting_activity(
+        mut self,
+        reporting_activity: Arc<WorkerActivity>,
+    ) -> Self {
+        self.reporting_activity = reporting_activity;
+        self
     }
 
     /// Main entry point: read objects from channel, filter, and delete.
@@ -511,6 +685,11 @@ impl ObjectDeleter {
             }
         };
 
+        // From here on the outcome of the deletion is known and only has to be
+        // reported. Nothing below checks the cancellation token, and the guard
+        // keeps the pipeline from stopping this worker while it makes progress.
+        let reporting = self.reporting_activity.begin();
+
         // Emit per-object stats and events for successes.
         for dk in &delete_result.deleted {
             let lookup_key = (dk.key.clone(), dk.version_id.clone());
@@ -570,6 +749,7 @@ impl ObjectDeleter {
                 .event_manager
                 .trigger_event(event_data)
                 .await;
+            self.reporting_activity.record_progress();
         }
 
         // Emit per-object stats and events for failures.
@@ -587,7 +767,10 @@ impl ObjectDeleter {
                 .event_manager
                 .trigger_event(event_data)
                 .await;
+            self.reporting_activity.record_progress();
         }
+
+        drop(reporting);
 
         // Set warning flag and optionally stop pipeline on deletion failures.
         if !delete_result.failed.is_empty() {

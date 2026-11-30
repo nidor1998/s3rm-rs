@@ -129,11 +129,11 @@ pub struct CLIArgs {
     // General options
     // -----------------------------------------------------------------------
     /// List objects that would be deleted without actually deleting them
-    #[arg(short = 'd', long, env, default_value_t = DEFAULT_DRY_RUN, conflicts_with = "force", help_heading = "General")]
+    #[arg(short = 'd', long, env, default_value_t = DEFAULT_DRY_RUN, conflicts_with = "force", group = "no_confirmation_prompt", help_heading = "General")]
     pub dry_run: bool,
 
     /// Skip the confirmation prompt before deleting
-    #[arg(short = 'f', long, env, default_value_t = DEFAULT_FORCE, help_heading = "General")]
+    #[arg(short = 'f', long, env, default_value_t = DEFAULT_FORCE, group = "no_confirmation_prompt", help_heading = "General")]
     pub force: bool,
 
     /// Hide the progress bar
@@ -325,8 +325,10 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[command(flatten)]
     pub verbosity: Verbosity<WarnLevel>,
 
-    /// Output structured logs in JSON format (requires -f/--force)
-    #[arg(long, env, default_value_t = DEFAULT_JSON_TRACING, requires = "force", help_heading = "Tracing/Logging")]
+    /// Output structured logs in JSON format (requires -f/--force or -d/--dry-run)
+    // JSON logging cannot show the confirmation prompt, so it needs one of the
+    // options that run without it (the `no_confirmation_prompt` group).
+    #[arg(long, env, default_value_t = DEFAULT_JSON_TRACING, requires = "no_confirmation_prompt", help_heading = "Tracing/Logging")]
     pub json_tracing: bool,
 
     /// Include AWS SDK internal traces in log output

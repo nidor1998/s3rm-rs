@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] A Lua `filter()` must now return a boolean (or `nil`). Lua treats every value except `nil` and
+  `false` as true, so a script that returned `0` or `"false"` to mean "keep" used to delete the object. Any other
+  return value is now an error that stops the pipeline with exit code `1`. `nil` (including a missing `return`)
+  keeps the object, as before. Scripts that rely on Lua truthiness must be updated, for example
+  `return string.find(obj.key, "%.tmp$")` becomes `return string.find(obj.key, "%.tmp$") ~= nil`. The return value
+  is only known when the script runs, so objects selected before the first non-boolean return value may already
+  have been deleted when the run stops. Check an updated script with `--dry-run` first.
+
+### Fixed
+
+- Batch deletion no longer issues `DeleteObject` fallback retries, or waits out the retry interval, after the
+  pipeline has been cancelled (Ctrl+C, `--max-delete`, or a fatal error in another worker). Objects whose fallback
+  was cancelled are reported as failed with the error from the `DeleteObjects` response. A fallback request that
+  is in flight when the pipeline is cancelled is waited for at most 1 second and then abandoned (S3 may still carry
+  it out), so that the deletions the `DeleteObjects` response had already confirmed are still reported.
+- `DeletionPipeline::run()` now waits until every stage has recorded its result. Previously `has_error()` could
+  still be `false`, and the `PIPELINE_ERROR` event could be skipped, immediately after a stage had failed. Once
+  the pipeline has been cancelled the wait is limited to 3 seconds (longer while a delete worker is still
+  reporting, see below, or for up to 3 more seconds if one has not yet reached a point where it can stop): a stage still running after that (for example
+  a listing request in retry backoff, a stalled `DeleteObjects` request, or a blocked filter or event callback) is
+  aborted and its result is discarded, while a stage that finished on its own in the meantime still has its
+  result recorded. `run()` then waits up to another 3 seconds for the aborted stages to stop, so nothing is
+  recorded and no event is fired after it has returned. The one exception is a callback that blocks its thread
+  for longer than that: it cannot be interrupted and runs on until it returns. `run()` does not wait for it, and
+  because such a callback keeps the event callback locked, `PIPELINE_ERROR`, `DELETE_CANCEL`, `PIPELINE_END` and
+  `STATS_REPORT` are dropped if they cannot be delivered within a further 3 seconds.
+  - A delete worker that has already received the result of its request is not aborted while it reports that
+    result (log, statistics, `DELETE_COMPLETE` / `DELETE_FAILED` events), even if that takes longer than 3 seconds
+    for a large batch with a slow event callback. It is aborted only once no delete worker has reported anything for 3 seconds.
+  - A run in which a stage had to be aborted now sets the warning flag (`has_warning()`, promoted to an error
+    with `--warn-as-error`), because its statistics and events may be incomplete: an S3 request that is aborted
+    may still be carried out by S3. The exit code after Ctrl+C is still `130`. Objects of a `DeleteObjects` request that had not returned 3 seconds
+    after the cancellation (including one being retried by the SDK), or whose reporting was cut short by a
+    blocked callback, can be deleted without being counted in the statistics.
+- `--json-tracing` can now be combined with `--dry-run`. It used to require `--force`, which conflicts with
+  `--dry-run`, so a dry run with JSON logs was impossible. `--json-tracing` alone is still rejected.
+
 ## [1.7.2] - 2026-11-28
 
 Dependency update.

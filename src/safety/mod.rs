@@ -6,7 +6,7 @@
 //! - Force flag: Skips confirmation prompts
 //! - Max-delete threshold: Enforced at deletion time in ObjectDeleter
 //! - Non-TTY detection: Errors when no TTY and --force is not set
-//! - JSON logging: Errors when JSON logging and --force is not set
+//! - JSON logging: Errors when JSON logging is on and neither --force nor --dry-run is set
 //!
 //! Note: Object count and size estimation is handled by dry-run mode.
 //! The confirmation prompt shows the target prefix to make clear what
@@ -133,7 +133,7 @@ impl PromptHandler for StdioPromptHandler {
 /// Orchestrates all safety checks in a defined order:
 /// 1. Dry-run mode check (skip confirmation — pipeline runs but deletions are simulated)
 /// 2. Force flag check (skip all prompts)
-/// 3. Environment check (error if non-TTY or JSON logging without --force)
+/// 3. Environment check (error if non-TTY or JSON logging without --force or --dry-run)
 /// 4. User confirmation prompt (require exact "yes" input)
 ///
 /// Note: Dry-run mode does NOT abort the pipeline. The pipeline runs fully
@@ -215,7 +215,8 @@ impl SafetyChecker {
     ///    the pipeline runs but the deletion layer simulates deletions)
     /// 2. If `force` is true → return `Ok(())`
     /// 3. If non-interactive (non-TTY or JSON logging) → return `Err`
-    ///    (unsafe to proceed without confirmation and without `--force`)
+    ///    (unsafe to proceed without confirmation and without `--force` or
+    ///    `--dry-run`)
     /// 4. Prompt for confirmation (require exact "yes" input)
     ///
     /// Note: Object count/size estimation is handled by dry-run mode.

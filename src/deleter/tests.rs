@@ -62,6 +62,11 @@ struct HeadObjectCall {
 struct MockStorage {
     stats_sender: Sender<DeletionStatistics>,
     delete_object_calls: Arc<Mutex<Vec<DeleteObjectCall>>>,
+    /// Notified on every delete_object call, so a test can react to one
+    /// without depending on wall-clock timing.
+    delete_object_called: Arc<tokio::sync::Notify>,
+    /// If set, delete_object does not respond until this is notified.
+    delete_object_release: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     delete_objects_calls: Arc<Mutex<Vec<DeleteObjectsCall>>>,
     head_object_calls: Arc<Mutex<Vec<HeadObjectCall>>>,
     /// If set, delete_object returns this error for matching keys.
@@ -112,6 +117,8 @@ impl MockStorage {
         Self {
             stats_sender,
             delete_object_calls: Arc::new(Mutex::new(Vec::new())),
+            delete_object_called: Arc::new(tokio::sync::Notify::new()),
+            delete_object_release: Arc::new(Mutex::new(None)),
             delete_objects_calls: Arc::new(Mutex::new(Vec::new())),
             head_object_calls: Arc::new(Mutex::new(Vec::new())),
             delete_object_error_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -218,6 +225,12 @@ impl StorageTrait for MockStorage {
                 version_id: version_id.clone(),
                 if_match: if_match.clone(),
             });
+        self.delete_object_called.notify_one();
+
+        let release = self.delete_object_release.lock().unwrap().clone();
+        if let Some(release) = release {
+            release.notified().await;
+        }
 
         // Return SDK error if set (takes precedence, fires once)
         if let Some(err) = self.delete_object_sdk_error.lock().unwrap().take() {
@@ -2087,6 +2100,173 @@ async fn batch_deleter_retryable_error_falls_back_to_single() {
     let single_calls = mock.delete_object_calls.lock().unwrap();
     assert_eq!(single_calls.len(), 1);
     assert_eq!(single_calls[0].key, "key/1");
+}
+
+#[tokio::test]
+async fn batch_deleter_fallback_issues_no_delete_after_cancellation() {
+    // Every key fails in the batch with a retryable error. Once the pipeline
+    // is cancelled, the fallback must not issue a single DeleteObject request.
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..5)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    for obj in &objects {
+        mock.batch_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+    }
+
+    let token = CancellationToken::new();
+    token.cancel();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token);
+    let config = make_test_config();
+
+    let result = deleter.delete(&objects, &config).await.unwrap();
+
+    // Cancelled before the first batch: nothing is requested or reported.
+    assert!(mock.delete_objects_calls.lock().unwrap().is_empty());
+    assert!(mock.delete_object_calls.lock().unwrap().is_empty());
+    assert!(result.deleted.is_empty());
+    assert!(result.failed.is_empty());
+}
+
+/// A batch of three objects in which `key/1` gets a retryable error, and the
+/// fallback DeleteObject for it does not respond until the returned `Notify`
+/// is notified. The pipeline is cancelled once that request is in flight.
+async fn delete_with_fallback_in_flight_at_cancellation(
+    respond_after_cancellation: bool,
+) -> (DeleteResult, MockStorage) {
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..3)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    mock.batch_error_keys
+        .lock()
+        .unwrap()
+        .insert("key/1".to_string(), "InternalError".to_string());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *mock.delete_object_release.lock().unwrap() = Some(release.clone());
+
+    let token = CancellationToken::new();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token.clone());
+    let config = make_test_config();
+
+    let in_flight = mock.delete_object_called.clone();
+    let canceller = tokio::spawn(async move {
+        in_flight.notified().await;
+        token.cancel();
+        if respond_after_cancellation {
+            release.notify_one();
+        }
+    });
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deleter.delete(&objects, &config),
+    )
+    .await
+    .expect("a fallback request in flight must not outlast a cancellation for long")
+    .unwrap();
+    canceller.await.unwrap();
+
+    (result, mock)
+}
+
+#[tokio::test]
+async fn batch_deleter_returns_batch_results_when_cancelled_during_a_stalled_fallback() {
+    // The DeleteObjects response has already confirmed two deletions when the
+    // pipeline is cancelled during a fallback request that never responds.
+    // The deleter must hand back what it knows instead of waiting for that
+    // request until the worker is stopped, which would lose the confirmed
+    // deletions too.
+    let (result, mock) = delete_with_fallback_in_flight_at_cancellation(false).await;
+
+    let mut deleted: Vec<&str> = result.deleted.iter().map(|d| d.key.as_str()).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, vec!["key/0", "key/2"]);
+
+    // The interrupted key is reported as failed with the batch error.
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].key, "key/1");
+    assert_eq!(result.failed[0].error_code, "InternalError");
+    assert_eq!(mock.delete_object_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn batch_deleter_keeps_a_fallback_response_that_arrives_just_after_cancellation() {
+    // A fallback request in flight at the cancellation is given a short time
+    // to respond, so that a deletion S3 has carried out is reported as one.
+    let (result, _mock) = delete_with_fallback_in_flight_at_cancellation(true).await;
+
+    assert_eq!(result.deleted.len(), 3);
+    assert!(result.failed.is_empty());
+}
+
+#[tokio::test]
+async fn batch_deleter_fallback_stops_retrying_when_cancelled_mid_retry() {
+    // The batch reports SlowDown for every key and every fallback DeleteObject
+    // fails too. Cancelling during the first retry sleep must end the fallback
+    // promptly: no further DeleteObject requests, and every key reported as
+    // failed with the batch error.
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..5)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    for obj in &objects {
+        mock.batch_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+        mock.delete_object_error_keys
+            .lock()
+            .unwrap()
+            .insert(obj.key().to_string(), "SlowDown".to_string());
+    }
+
+    let token = CancellationToken::new();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token.clone());
+    let mut config = make_test_config();
+    config.force_retry_config.force_retry_count = 3;
+    // Long enough that the test can only finish quickly through cancellation.
+    config.force_retry_config.force_retry_interval_milliseconds = 60_000;
+
+    // Cancel as soon as the first fallback attempt has been made. The test
+    // runtime is single-threaded and the deleter does not yield between that
+    // attempt and the retry sleep, so the cancellation always lands in the
+    // sleep, whatever the load on the machine.
+    let first_attempt = mock.delete_object_called.clone();
+    let canceller = tokio::spawn(async move {
+        first_attempt.notified().await;
+        token.cancel();
+    });
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deleter.delete(&objects, &config),
+    )
+    .await
+    .expect("fallback must stop promptly after cancellation")
+    .unwrap();
+    canceller.await.unwrap();
+
+    // Only the first attempt for the first key was made before cancellation.
+    let single_calls = mock.delete_object_calls.lock().unwrap();
+    assert_eq!(single_calls.len(), 1);
+    assert_eq!(single_calls[0].key, "key/0");
+
+    assert!(result.deleted.is_empty());
+    assert_eq!(result.failed.len(), 5);
+    assert!(result.failed.iter().all(|f| f.error_code == "SlowDown"));
 }
 
 #[tokio::test]
@@ -6491,4 +6671,118 @@ fn extract_error_code_from_service_error_without_code_returns_unknown() {
     let err = anyhow::anyhow!(sdk_error).context("aws_sdk_s3::client::delete_object() failed.");
 
     assert_eq!(extract_delete_object_error_code(&err), "unknown");
+}
+
+// ---------------------------------------------------------------------------
+// WorkerActivity: stopping a delete worker after a cancellation
+// ---------------------------------------------------------------------------
+
+// A worker that is waiting for something other than its own report (a stalled
+// S3 request) is stopped as soon as that is asked for.
+#[tokio::test]
+async fn a_worker_that_is_not_reporting_stops_when_asked_to() {
+    let activity = Arc::new(ReportingActivity::default());
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let worker = {
+        let polled = polled.clone();
+        tokio::spawn(activity.worker().run(async move {
+            polled.notify_one();
+            std::future::pending::<()>().await
+        }))
+    };
+
+    // The worker must be parked before it is asked to stop: one that is first
+    // polled afterwards stops without ever having to be woken. It parks in the
+    // same poll that sends the signal, which this single-threaded test cannot
+    // interleave with.
+    polled.notified().await;
+    assert_eq!(activity.running(), 1);
+
+    activity.request_stop();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .expect("the worker must stop when asked to")
+        .unwrap();
+
+    assert_eq!(output, None);
+    assert_eq!(activity.running(), 0);
+}
+
+// The stop request can arrive while the worker is being polled, after it has
+// received the outcome of a deletion and before it has started to report it.
+// The worker must still be left to report all of it, and is only stopped once
+// it waits for something else.
+#[tokio::test]
+async fn a_worker_asked_to_stop_just_before_it_reports_finishes_the_report() {
+    let activity = Arc::new(ReportingActivity::default());
+    let worker_activity = activity.worker();
+    let reported = Arc::new(AtomicU64::new(0));
+
+    let output = {
+        let activity = activity.clone();
+        let worker_activity = worker_activity.clone();
+        let reported = reported.clone();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            worker_activity.clone().run(async move {
+                // Within one poll: the request comes first, the report second.
+                activity.request_stop();
+                let reporting = worker_activity.begin();
+                for _ in 0..3 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    reported.fetch_add(1, Ordering::SeqCst);
+                    worker_activity.record_progress();
+                }
+                drop(reporting);
+
+                std::future::pending::<()>().await;
+            }),
+        )
+        .await
+        .expect("the worker must stop once it has finished the report")
+    };
+
+    assert_eq!(output, None);
+    assert_eq!(
+        reported.load(Ordering::SeqCst),
+        3,
+        "the report was cut short"
+    );
+    assert_eq!(activity.reporting(), 0);
+    assert_eq!(activity.running(), 0);
+}
+
+// A worker that finishes by itself returns its result, also after it has been
+// asked to stop, and no longer counts as running.
+#[tokio::test]
+async fn a_worker_that_finishes_returns_its_result() {
+    let activity = Arc::new(ReportingActivity::default());
+
+    assert_eq!(activity.worker().run(async { 1 }).await, Some(1));
+    assert_eq!(activity.running(), 0);
+
+    let worker_activity = activity.worker();
+    let output = worker_activity
+        .clone()
+        .run(async {
+            let _reporting = worker_activity.begin();
+            activity.request_stop();
+            tokio::task::yield_now().await;
+            2
+        })
+        .await;
+    assert_eq!(output, Some(2));
+    assert_eq!(activity.running(), 0);
+}
+
+// A worker that is dropped before it has run (its task was aborted) does not
+// count as running either.
+#[tokio::test]
+async fn a_worker_dropped_before_it_runs_does_not_count_as_running() {
+    let activity = Arc::new(ReportingActivity::default());
+    let worker = activity.worker().run(std::future::pending::<()>());
+    assert_eq!(activity.running(), 1);
+
+    drop(worker);
+    assert_eq!(activity.running(), 0);
 }

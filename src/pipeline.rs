@@ -4824,12 +4824,15 @@ mod tests {
                 let _guard = stage_guard;
                 cancellation_token.cancel();
                 // Busy, without yielding, until after the stage has been
-                // aborted, and then for a while longer, during which `run()`
-                // has to wait.
+                // aborted, and then for a little longer, during which `run()`
+                // has to wait. That must end before `run()` gives up on the
+                // stage, a whole grace period after the abort, so it is kept
+                // short: just long enough for a `run()` that does not wait to
+                // return first.
                 while !probe_aborted_in_stage.load(Ordering::SeqCst) {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                std::thread::sleep(STAGE_SHUTDOWN_GRACE_PERIOD / 2);
+                std::thread::sleep(STAGE_SHUTDOWN_GRACE_PERIOD / 10);
                 tokio::task::yield_now().await;
                 ran_past_await_point_in_stage.store(true, Ordering::SeqCst);
             },

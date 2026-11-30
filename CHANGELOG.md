@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it out), so that the deletions the `DeleteObjects` response had already confirmed are still reported.
 - `DeletionPipeline::run()` now waits until every stage has recorded its result. Previously `has_error()` could
   still be `false`, and the `PIPELINE_ERROR` event could be skipped, immediately after a stage had failed. Once
-  the pipeline has been cancelled the wait is limited to 3 seconds (longer only while a delete worker is still
-  reporting, see below): a stage still running after that (for example
+  the pipeline has been cancelled the wait is limited to 3 seconds (longer while a delete worker is still
+  reporting, see below, or for up to 3 more seconds if one has not yet reached a point where it can stop): a stage still running after that (for example
   a listing request in retry backoff, a stalled `DeleteObjects` request, or a blocked filter or event callback) is
   aborted and its result is discarded, while a stage that finished on its own in the meantime still has its
   result recorded. `run()` then waits up to another 3 seconds for the aborted stages to stop, so nothing is
@@ -37,7 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `STATS_REPORT` are dropped if they cannot be delivered within a further 3 seconds.
   - A delete worker that has already received the result of its request is not aborted while it reports that
     result (log, statistics, `DELETE_COMPLETE` / `DELETE_FAILED` events), even if that takes longer than 3 seconds
-    for a large batch with a slow event callback. It is aborted only once it has reported nothing for 3 seconds.
+    for a large batch with a slow event callback. It is aborted only once no delete worker has reported anything for 3 seconds.
   - A run in which a stage had to be aborted now sets the warning flag (`has_warning()`, promoted to an error
     with `--warn-as-error`), because its statistics and events may be incomplete: an S3 request that is aborted
     may still be carried out by S3. The exit code after Ctrl+C is still `130`. Objects of a `DeleteObjects` request that had not returned 3 seconds

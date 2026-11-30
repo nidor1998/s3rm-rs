@@ -65,6 +65,8 @@ struct MockStorage {
     /// Notified on every delete_object call, so a test can react to one
     /// without depending on wall-clock timing.
     delete_object_called: Arc<tokio::sync::Notify>,
+    /// If set, delete_object does not respond until this is notified.
+    delete_object_release: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     delete_objects_calls: Arc<Mutex<Vec<DeleteObjectsCall>>>,
     head_object_calls: Arc<Mutex<Vec<HeadObjectCall>>>,
     /// If set, delete_object returns this error for matching keys.
@@ -116,6 +118,7 @@ impl MockStorage {
             stats_sender,
             delete_object_calls: Arc::new(Mutex::new(Vec::new())),
             delete_object_called: Arc::new(tokio::sync::Notify::new()),
+            delete_object_release: Arc::new(Mutex::new(None)),
             delete_objects_calls: Arc::new(Mutex::new(Vec::new())),
             head_object_calls: Arc::new(Mutex::new(Vec::new())),
             delete_object_error_keys: Arc::new(Mutex::new(HashMap::new())),
@@ -223,6 +226,11 @@ impl StorageTrait for MockStorage {
                 if_match: if_match.clone(),
             });
         self.delete_object_called.notify_one();
+
+        let release = self.delete_object_release.lock().unwrap().clone();
+        if let Some(release) = release {
+            release.notified().await;
+        }
 
         // Return SDK error if set (takes precedence, fires once)
         if let Some(err) = self.delete_object_sdk_error.lock().unwrap().take() {
@@ -2123,6 +2131,81 @@ async fn batch_deleter_fallback_issues_no_delete_after_cancellation() {
     assert!(mock.delete_objects_calls.lock().unwrap().is_empty());
     assert!(mock.delete_object_calls.lock().unwrap().is_empty());
     assert!(result.deleted.is_empty());
+    assert!(result.failed.is_empty());
+}
+
+/// A batch of three objects in which `key/1` gets a retryable error, and the
+/// fallback DeleteObject for it does not respond until the returned `Notify`
+/// is notified. The pipeline is cancelled once that request is in flight.
+async fn delete_with_fallback_in_flight_at_cancellation(
+    respond_after_cancellation: bool,
+) -> (DeleteResult, MockStorage) {
+    init_dummy_tracing_subscriber();
+    let (stats_sender, _stats_receiver) = async_channel::unbounded();
+    let (boxed, mock) = make_mock_storage_boxed(stats_sender);
+
+    let objects: Vec<S3Object> = (0..3)
+        .map(|i| make_s3_object(&format!("key/{i}"), 100))
+        .collect();
+    mock.batch_error_keys
+        .lock()
+        .unwrap()
+        .insert("key/1".to_string(), "InternalError".to_string());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *mock.delete_object_release.lock().unwrap() = Some(release.clone());
+
+    let token = CancellationToken::new();
+    let deleter = BatchDeleter::new(boxed).with_cancellation_token(token.clone());
+    let config = make_test_config();
+
+    let in_flight = mock.delete_object_called.clone();
+    let canceller = tokio::spawn(async move {
+        in_flight.notified().await;
+        token.cancel();
+        if respond_after_cancellation {
+            release.notify_one();
+        }
+    });
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        deleter.delete(&objects, &config),
+    )
+    .await
+    .expect("a fallback request in flight must not outlast a cancellation for long")
+    .unwrap();
+    canceller.await.unwrap();
+
+    (result, mock)
+}
+
+#[tokio::test]
+async fn batch_deleter_returns_batch_results_when_cancelled_during_a_stalled_fallback() {
+    // The DeleteObjects response has already confirmed two deletions when the
+    // pipeline is cancelled during a fallback request that never responds.
+    // The deleter must hand back what it knows instead of waiting for that
+    // request until the worker is stopped, which would lose the confirmed
+    // deletions too.
+    let (result, mock) = delete_with_fallback_in_flight_at_cancellation(false).await;
+
+    let mut deleted: Vec<&str> = result.deleted.iter().map(|d| d.key.as_str()).collect();
+    deleted.sort_unstable();
+    assert_eq!(deleted, vec!["key/0", "key/2"]);
+
+    // The interrupted key is reported as failed with the batch error.
+    assert_eq!(result.failed.len(), 1);
+    assert_eq!(result.failed[0].key, "key/1");
+    assert_eq!(result.failed[0].error_code, "InternalError");
+    assert_eq!(mock.delete_object_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn batch_deleter_keeps_a_fallback_response_that_arrives_just_after_cancellation() {
+    // A fallback request in flight at the cancellation is given a short time
+    // to respond, so that a deletion S3 has carried out is reported as one.
+    let (result, _mock) = delete_with_fallback_in_flight_at_cancellation(true).await;
+
+    assert_eq!(result.deleted.len(), 3);
     assert!(result.failed.is_empty());
 }
 

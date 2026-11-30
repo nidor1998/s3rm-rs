@@ -14,17 +14,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return value is now an error that stops the pipeline with exit code `1`. `nil` (including a missing `return`)
   keeps the object, as before. Scripts that rely on Lua truthiness must be updated, for example
   `return string.find(obj.key, "%.tmp$")` becomes `return string.find(obj.key, "%.tmp$") ~= nil`. The return value
-  is only known when the script runs, so objects selected before the first non-boolean return value have already
-  been deleted when the run stops. Check an updated script with `--dry-run` first.
+  is only known when the script runs, so objects selected before the first non-boolean return value may already
+  have been deleted when the run stops. Check an updated script with `--dry-run` first.
 
 ### Fixed
 
 - Batch deletion no longer issues `DeleteObject` fallback retries, or waits out the retry interval, after the
   pipeline has been cancelled (Ctrl+C, `--max-delete`, or a fatal error in another worker). Objects whose fallback
-  was cancelled are reported as failed with the error from the `DeleteObjects` response.
+  was cancelled are reported as failed with the error from the `DeleteObjects` response. A fallback request that
+  is in flight when the pipeline is cancelled is waited for at most 1 second and then abandoned (S3 may still carry
+  it out), so that the deletions the `DeleteObjects` response had already confirmed are still reported.
 - `DeletionPipeline::run()` now waits until every stage has recorded its result. Previously `has_error()` could
   still be `false`, and the `PIPELINE_ERROR` event could be skipped, immediately after a stage had failed. Once
-  the pipeline has been cancelled the wait is limited to 3 seconds: a stage still running after that (for example
+  the pipeline has been cancelled the wait is limited to 3 seconds (longer only while a delete worker is still
+  reporting, see below): a stage still running after that (for example
   a listing request in retry backoff, a stalled `DeleteObjects` request, or a blocked filter or event callback) is
   aborted and its result is discarded, while a stage that finished on its own in the meantime still has its
   result recorded. `run()` then waits up to another 3 seconds for the aborted stages to stop, so nothing is

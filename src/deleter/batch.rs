@@ -27,6 +27,21 @@ pub const NOT_REPORTED_ERROR_CODE: &str = "NotReported";
 /// codes that cannot be told apart (the message lists the codes).
 pub const AMBIGUOUS_ERROR_CODE: &str = "Ambiguous";
 
+/// How long a fallback DeleteObject request that is in flight when the pipeline
+/// is cancelled is still waited for.
+///
+/// The batch deleter holds the outcome of the whole DeleteObjects response
+/// while a fallback runs, and the pipeline stops a delete worker that has not
+/// started reporting a few seconds after a cancellation. Waiting for a stalled
+/// fallback until then would lose the deletions the response has already
+/// confirmed, so this must stay well below that grace period
+/// (`STAGE_SHUTDOWN_GRACE_PERIOD` in `pipeline.rs`).
+const FALLBACK_CANCELLATION_GRACE_PERIOD: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(50)
+} else {
+    std::time::Duration::from_secs(1)
+};
+
 /// Determines whether an S3 batch deletion error code is retryable.
 ///
 /// Retryable errors are transient server-side issues that may succeed
@@ -91,9 +106,10 @@ impl BatchDeleter {
     /// Logs that the fallback for `key` stopped because the pipeline was cancelled.
     ///
     /// `attempts_sent` is the number of DeleteObject requests already sent for
-    /// the key. All of them failed, but a request that failed on the client
-    /// side (a timeout, a dropped connection) may still have been applied by
-    /// S3, so the object is only known not to be deleted when none was sent.
+    /// the key. None of them succeeded, but a request that failed on the
+    /// client side (a timeout, a dropped connection), or that was abandoned
+    /// while in flight, may still have been applied by S3, so the object is
+    /// only known not to be deleted when none was sent.
     fn warn_fallback_cancelled(
         key: &str,
         version_id: Option<&str>,
@@ -168,15 +184,33 @@ impl BatchDeleter {
                 }
             }
 
-            match self
-                .target
-                .delete_object(
-                    key,
-                    version_id.map(|v| v.to_string()),
-                    if_match_etag.clone(),
-                )
-                .await
-            {
+            let request = self.target.delete_object(
+                key,
+                version_id.map(|v| v.to_string()),
+                if_match_etag.clone(),
+            );
+            tokio::pin!(request);
+
+            // The request cannot be recalled, but it is not waited for
+            // indefinitely once the pipeline has been cancelled either: the
+            // caller still has the rest of the batch to report. A response
+            // that is already there, or that arrives shortly, is used.
+            let response = tokio::select! {
+                biased;
+                response = &mut request => Some(response),
+                _ = self.cancellation_token.cancelled() => {
+                    tokio::time::timeout(FALLBACK_CANCELLATION_GRACE_PERIOD, &mut request)
+                        .await
+                        .ok()
+                }
+            };
+            let Some(response) = response else {
+                // S3 may still carry out the abandoned request.
+                Self::warn_fallback_cancelled(key, version_id, code, message, attempt + 1);
+                return Err(Self::fallback_failure(key, version_id, code, message));
+            };
+
+            match response {
                 Ok(_) => {
                     return Ok(DeletedKey {
                         key: key.to_string(),

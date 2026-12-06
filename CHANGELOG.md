@@ -7,8 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.8.0] - 2026-12-06
 
-Bug-fix release. This release contains a breaking change to the values a Lua `filter()`
-(`--filter-callback-lua-script`) may return.
+Bug-fix release. We've identified bugs in Fable 5.2 and fixed all major ones. This release contains a breaking change
+to the values a Lua `filter()` (`--filter-callback-lua-script`) may return.
 
 ### Fixed
 

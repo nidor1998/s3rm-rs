@@ -1209,90 +1209,165 @@ The codebase was built through spec-driven development: 45 tasks executed sequen
 <details>
 <summary>Click to expand the full AI assessment</summary>
 
-> Assessment date: September 13, 2026
+> Assessment date: December 17, 2026
 >
-> Assessed version: s3rm-rs v1.6.2 (commit `e912a8b`)
+> Assessed version: s3rm-rs v1.8.0 (commit `7d6c174`; the files under `src/`, `tests/` and `examples/` are unchanged since the v1.8.0 release commit)
 >
-> Assessor: Claude Fable 5.1 (model ID `claude-fable-5-1`), Anthropic. Effort: full-depth review — every file under `src/`, `tests/`, and `examples/`, plus `build.rs` and `Cargo.toml` (about 47,000 lines), was read in full rather than sampled; `cargo fmt --check`, `cargo clippy --all-features --all-targets`, the unit/property/CLI test suites, the doc-tests, and `cargo deny check` were re-run locally on this revision; the E2E suites were compiled under `--cfg e2e_test` but not executed (they hit live AWS); the supplied `lcov.info` and `llvm-cov-report.txt` were cross-checked against each other. This assessment was written from scratch, does not reuse any earlier AI assessment's conclusions, and reflects the AI's honest evaluation without editing for marketing purposes.
+> Assessor: Claude Fable 5.2 (model ID `claude-fable-5-2`), Anthropic.
+>
+> Scope: every Rust file under `src/`, `tests/` and `examples/`, plus `build.rs`, `Cargo.toml`, `deny.toml` and the CI test workflow (about 50,000 lines of Rust). Nothing was sampled. This assessment was written from scratch for this revision.
+>
+> How the work was done: the assessor read all non-test code directly. The test code was read in full by five additional instances of the same model, each of which reported what the tests assert with file and line references. Two further instances reviewed the non-test code independently, without being given the assessor's conclusions; their findings were checked against the code before being included here. All of this is AI review, and the conclusions are the AI's own.
+>
+> What was run: `cargo fmt --check`, `cargo clippy --all-features --all-targets`, `cargo test --all-features` and `cargo deny check` were run locally on this revision. The E2E suite was compiled and linted under `--cfg e2e_test` but **not executed** by the assessor, because it deletes objects in a real AWS account; the maintainer runs it. The coverage figures come from the `lcov.info` file supplied by the maintainer (generated on December 8, 2026 from the unit and E2E runs combined); the assessor parsed that file and did not regenerate it.
 
-**Is s3rm designed to prevent accidental deletions, and is it sufficiently tested?**
+**The question:** can s3rm be relied on to delete what the operator selected, and nothing else?
 
-A deletion tool has two distinct failure modes: the operator asks for the wrong thing (wrong bucket, wrong prefix, forgot to preview), or the software deletes something the operator did not ask for. I evaluated both separately.
+A deletion tool can fail in two ways. The operator can ask for the wrong thing (wrong bucket, wrong prefix, no preview), or the software can do something other than what was asked. The two are assessed separately below, followed by what the tests do and do not establish, the defects and limitations found, and a conclusion.
 
-#### Protection against operator mistakes
+#### What the code does to limit operator mistakes
 
-1. **Confirmation prompt** (`src/safety/mod.rs`). The answer must be exactly `yes` after whitespace trimming; `y`, `YES`, `yep`, and an empty line are all rejected and the program prints `Deletion cancelled.` and exits 0. The prompt names the target as `s3://bucket/prefix`, and when no prefix was given it escalates to a highlighted "ALL objects in bucket … will be deleted (no prefix specified)" warning. It also reminds the operator that deletions from non-versioned buckets are unrecoverable and suggests `--dry-run`. The CLI installs its Ctrl+C handler only after the prompt returns, so Ctrl+C at the prompt terminates the process through the default signal handler instead of being swallowed.
-2. **Dry-run is a separate code path, not a flag checked deep inside the deleter.** With `--dry-run` the worker builds a synthetic success result from the buffer and never calls the batch or single deleter (`src/deleter/mod.rs`, `delete_buffered_objects`). Completions are logged with a `[dry-run]` prefix, `--dry-run` conflicts with `--force` at the argument-parser level, and the default log level is raised to Info so the preview is visible. The only S3 calls made are read-only: `ListObjects`/`ListObjectVersions`, `GetBucketVersioning`, and `HeadObject`/`GetObjectTagging` when attribute filters are configured, so the preview matches a real run exactly.
-3. **Non-interactive detection.** When stdin or stdout is not a terminal, or `--json-tracing` is on, a destructive run without `--force` or `--dry-run` fails with exit code 2 before any listing starts. `--json-tracing` is additionally rejected by clap unless `--force` or `--dry-run` is given. A subprocess test pins the exit code and the error text.
-4. **`--max-delete` is a hard cap.** Each worker increments a shared `AtomicU64` with `SeqCst` ordering *before* an object is admitted to its delete buffer. The first increment that exceeds the limit flushes only the already-admitted buffer, sets the warning flag, emits a `DELETE_FAILED` event, and cancels the pipeline. Because admission is counted globally before deletion, the cap cannot be overshot regardless of `--worker-size`. One nuance I verified in the code: a worker that had admitted an object but had not yet flushed it exits on cancellation without deleting, so with several workers the final count can land *below* the cap. It can never land above it.
-5. **Express One Zone auto-detection.** A bucket name ending in `--x-s3` forces `batch_size = 1` (with a warning if the operator asked for something else), disables parallel listing, and skips the versioning check that directory buckets do not support. `--allow-parallel-listings-in-express-one-zone` is the explicit opt-out.
-6. **Runtime prerequisite checks that also cover library users** (`DeletionPipeline::check_prerequisites`). Even when `Config` is built by hand and clap validation is bypassed, the pipeline refuses `--keep-latest-only` or `--filter-delete-marker-only` without `--delete-all-versions`, refuses `--if-match` together with `--delete-all-versions`, and refuses the two version-only modes on a bucket that has never been versioned. A versioning-*suspended* bucket is correctly treated as versioned, so `--delete-all-versions` really removes retained versions instead of quietly adding null delete markers.
-7. **Ctrl+C.** SIGINT cancels the token; every stage observes it, workers drop objects still sitting in their buffers, and the process exits 130. Six process-level tests drive the real binary against an in-process fake S3 endpoint and interrupt it during dry-run listing, parallel listing, batch deletion, single-object deletion, and versioned deletion.
+1. **Confirmation prompt** (`src/safety/mod.rs`). Without `--force` or `--dry-run`, the run stops and asks. The input line is trimmed of surrounding whitespace and must then equal `yes`; `y`, `YES`, an empty line and end-of-input are all treated as "no". A declined prompt prints `Deletion cancelled.` and exits with code 0. The prompt shows the target as `s3://bucket/prefix` and uses a stronger warning when no prefix was given. It does not show the active filters or whether `--delete-all-versions` is set.
+2. **Dry-run.** With `--dry-run`, the delete worker builds a simulated result and does not call the deletion code at all. The three places in the code that send a delete request to S3 (`src/deleter/single.rs`, and two in `src/deleter/batch.rs`) are reachable only from one call in `src/deleter/mod.rs`, and that call is in the branch that is skipped when dry-run is on. Listing, `GetBucketVersioning`, `HeadObject` and `GetObjectTagging` (all read-only) still run, so the preview uses the same selection logic as a real run. `--dry-run` and `--force` cannot be combined.
+3. **Non-interactive refusal.** When stdin or stdout is not a terminal, or JSON logging is on, a run without `--force` or `--dry-run` exits with code 2 before listing anything.
+4. **`--max-delete`.** Each object that has passed every filter increments a shared counter before it is queued for deletion, and only objects whose count is within the limit are queued. The number of objects sent for deletion therefore cannot exceed the limit, with any number of workers. The details of what happens at the limit are listed under findings.
+5. **Runtime checks that also apply to library callers** (`DeletionPipeline::check_prerequisites`). `--keep-latest-only` and `--filter-delete-marker-only` are refused without `--delete-all-versions` and on a bucket that was never versioned; `--if-match` is refused together with `--delete-all-versions`. A versioning-suspended bucket is treated as versioned.
+6. **Express One Zone.** A bucket name ending in `--x-s3` switches the CLI to single-object deletion and sequential listing and skips the versioning check.
+7. **Ctrl+C.** The signal handler is installed after the prompt, so Ctrl+C at the prompt ends the process immediately. During a run, Ctrl+C cancels all stages, unsent objects are dropped, and the process exits with code 130.
 
-#### Protection against software bugs
+#### What the code does to limit the effect of software defects
 
-- **Prefix scoping is delegated to S3.** The prefix is passed as the `prefix` parameter of `ListObjectsV2`/`ListObjectVersions`, and every key returned by the listing is used verbatim for `HeadObject`, `GetObjectTagging`, and both delete APIs. There is no prefix re-joining anywhere, so the classic double-prefix or stripped-prefix bug cannot occur. E2E tests create `data/`, `data-archive/`, and `other/` and confirm only `data/` is touched, in batch mode, single mode, on versioned buckets, and in the keep-latest-only and delete-marker-only modes.
-- **Every filter fails closed.** A filter whose configuration is unexpectedly absent skips the object; a regex whose evaluation errors (fancy-regex backtrack limit) skips the object; a timestamp that cannot be converted skips the object; a negative size skips the object. Delete markers are excluded by the size filters and, inside the deleter, by the content-type, metadata, and tag filters, which both prevents resurrecting a hidden object and avoids the HTTP 405 those APIs return for marker versions. `--keep-latest-only` keeps anything that is not explicitly `is_latest = false`, including non-versioned objects and entries where S3 omitted the flag.
-- **Attribute-filter API errors are not guessed around.** A 404 from `HeadObject`/`GetObjectTagging` skips the object; any other error cancels the whole pipeline.
-- **Batch deletion handles partial failure per key.** Retryable S3 error codes (`InternalError`, `SlowDown`, `ServiceUnavailable`, `RequestTimeout`) fall back to individual `DeleteObject` calls governed by `--force-retry-count`; non-retryable codes become warnings (exit 3), or cancel the run under `--warn-as-error` (exit 1). The single deleter extracts the real S3 error code from the SDK error chain rather than reporting a generic string. Batches never exceed 1,000 objects.
-- **Listing is defensive.** A truncated page without a continuation token is an error, and a page that returns the same token or marker twice is refused rather than looped forever. Parallel listing fans out on `CommonPrefixes` under a semaphore, joins every sub-task, and cancels the pipeline on any sub-task error or panic.
-- **`--if-match` is wired end to end.** The listing ETag is sent as `If-Match` on `DeleteObject` and as the per-object ETag in `DeleteObjects`; the single-delete fallback carries the ETag too; `PreconditionFailed` is non-retryable and becomes a warning. An E2E test overwrites three objects between listing and deletion and asserts exactly seven deletions and three survivors.
-- **Panics are isolated and never silent.** Every stage runs under a supervisor task; a panic sets `has_panic`, cancels the pipeline, and the CLI exits 101. `run()` asserts it is called at most once.
-- **Credentials are handled carefully.** Secret keys and session tokens are zeroized on drop, the `Debug` output masks the access key and redacts the rest, and `--help` hides environment-supplied values.
-- **Lua is sandboxed by default** (no `os`/`io`), memory-limited, and time-limited through an instruction-count hook. A filter-script error cancels the pipeline (fail closed); an event-script error only warns.
-- **Output paths tolerate closed pipes.** Completion scripts, tracing output, and the final summary are written through pipe-safe writers; process tests run the binary with pre-closed stdout and stderr and require normal exit codes.
+- **Keys are never rewritten.** The prefix is passed to S3 as the `prefix` parameter of the listing call. Every key that S3 returns is used unchanged for `HeadObject`, `GetObjectTagging`, `DeleteObject` and `DeleteObjects`. No code joins, strips or re-encodes prefixes or keys.
+- **Filters skip when in doubt.** Each filter returns "do not delete" when its configuration is missing, when a regex evaluation fails, when a timestamp cannot be converted, or when a size is negative. `--keep-latest-only` keeps every entry that S3 did not explicitly mark as non-latest. A Lua filter must return a boolean; `nil` keeps the object and any other type stops the run.
+- **Delete markers are left alone when a filter cannot describe them.** Size, content-type, metadata and tag filters never select a delete marker, because removing a latest delete marker makes the hidden object visible again.
+- **A failed lookup never leads to a deletion.** If `HeadObject` or `GetObjectTagging` returns 404 the object is skipped; any other error stops the whole run.
+- **Batch responses are matched to the request.** The result of `DeleteObjects` is reconciled against the objects that were submitted (`reconcile` in `src/deleter/batch.rs`). An entry for a key that was not submitted is ignored. An object whose outcome the response does not determine is recorded as failed (`NotReported`) and is not retried. A retry always uses the submitted object's own key, version ID and ETag. Batches never exceed 1,000 objects.
+- **Listing stops instead of looping or guessing.** A truncated page without a continuation token is an error, as is a page that repeats the previous token. An error or panic in any parallel listing task stops the run.
+- **Failures are not reported as success.** Every stage runs in a supervised task, and `run()` waits for all of them before returning. A listing error, filter error or failed `DeleteObjects` request ends with exit code 1; per-object failures end with exit code 3 (1 with `--warn-as-error`); a panic ends with exit code 101. No path was found in which a failed deletion or a failed listing leads to exit code 0.
+- **Credentials.** Secret keys and session tokens are zeroized on drop and redacted in debug output; `--help` hides values taken from the environment.
 
-#### What the tests actually verify
+#### Result of the code review
 
-I read every test rather than trusting the counts. The suites below are the ones that would catch the bug classes that matter for a deletion tool:
+Reading all non-test code, the assessor and the two independent review passes looked specifically for four things, and for Amazon S3 found no code path that does any of them:
 
-- **Dry-run never deletes**: unit tests use a mock storage that records every API call and assert zero delete calls; E2E tests list the bucket afterwards and assert every object and every version is still present, including combined with `--delete-all-versions`, `--keep-latest-only`, and `--filter-delete-marker-only`.
-- **Version-ID-level assertions**: the keep-latest-only and delete-marker-only suites record every version ID before the run and assert per ID that old versions are gone, latest versions are retained, and delete markers are retained or removed as specified, including a 1,000-key × 2-version run with eight workers and a "three old versions under a latest delete marker" case.
-- **Delete markers under attribute filters**: dedicated E2E tests for content-type, metadata, tag, and both size filters on versioned buckets containing markers assert the run does not abort and the markers are left in place.
-- **All ten filters combined**: 20 objects with diverse properties, one object per exclusion reason, exactly three deleted.
-- **Failure handling against real S3**: a bucket policy denies deletion on one prefix; tests assert exact deleted/failed counts, the `AccessDenied` code in events for both deleters, and that `--warn-as-error` promotes the warning in batch and single modes.
-- **Scale and concurrency**: 5,000 objects in a six-level hierarchy with and without a prefix on both standard and Express One Zone buckets; 500 objects with 32 workers cross-checked against event counts; a listing queue of size 2 for backpressure; 997 objects with batch size 100 for boundary handling; pagination with `--max-keys` of 2, 5, 7, and 10 through sequential and parallel listing of objects and versions.
-- **Property tests** (58 proptest blocks): only the exact string `yes` is accepted; the max-delete counter never exceeds the limit plus the triggering object; batches never exceed 1,000; every filter predicate agrees with an independent reference computation across random inputs; keep-latest-only is decided solely by `is_latest`; access-key masking never leaks the middle of a key.
+- deleting an object outside the bucket and prefix the operator named;
+- sending a delete request during `--dry-run`, after a declined prompt, or beyond `--max-delete`;
+- starting a new delete request after a cancellation has been observed;
+- exiting with code 0 after a deletion or listing failure.
 
-| Check | Result on v1.6.2 |
+This is a statement about what the review found, not a proof. The defects and limitations that were found are listed under "Findings and known limitations".
+
+#### What was measured
+
+| Check | Result on v1.8.0 |
 |---|---|
-| Library unit + property tests | 950 passed, 0 failed |
-| Binary unit tests | 43 passed, 0 failed |
-| CLI subprocess tests (exit codes, broken pipe, SIGINT) | 13 passed, 0 failed |
-| Doc-tests | 15 passed, 0 failed |
-| E2E tests against live AWS S3 | 141 across 18 files; compiled by me, executed by the maintainer, not re-run here |
-| `cargo fmt --check` / `cargo clippy --all-features --all-targets` | clean, 0 warnings |
-| `cargo deny check` | advisories, bans, licenses, sources all ok |
-| Coverage (`cargo llvm-cov`) | 98.34% regions, 98.25% functions, 98.41% lines |
+| Library unit and property tests | 1,082 passed, 0 failed (run by the assessor) |
+| Binary unit tests | 43 passed, 0 failed (run by the assessor) |
+| CLI subprocess tests (exit codes, closed pipes, SIGINT) | 16 passed, 0 failed (run by the assessor) |
+| Doc-tests | 15 passed, 0 failed (run by the assessor) |
+| E2E tests against live Amazon S3 | 144 tests in 18 files; compiled and linted by the assessor, executed by the maintainer, not re-run here |
+| `cargo fmt --check` | clean |
+| `cargo clippy --all-features --all-targets` (also under `--cfg e2e_test`) | 0 warnings |
+| `cargo deny check` | advisories ok, bans ok, licenses ok, sources ok; 2 warnings for yanked crate versions (`serde` 1.0.229, `serde_core` 1.0.229) |
+| Line coverage, all instrumented lines (`lcov.info`) | 16,480 of 16,660 = 98.92% |
+| Function coverage (`lcov.info`) | 1,820 of 1,849 = 98.43% |
+| Line coverage, non-test code only (computed from `lcov.info`) | 5,223 of 5,275 = 99.01% |
+| Branch coverage | not recorded in `lcov.info` |
 
-The uncovered lines cluster where they should: the real stdin prompt handler (`safety/mod.rs`, which cannot be driven without a terminal and is tested through a trait mock instead), the `process::exit` branches in `main.rs`, tracing initialisation, and clap-generated code. I did not find any uncovered code that participates in a deletion decision.
+About the coverage figures:
+
+- The 98.92% figure counts test code as well as non-test code, because the unit tests live in the same files. The non-test figure was computed by the assessor by taking only the lines above each file's test module.
+- Line coverage shows that a line ran during some test. It does not show that the test checked the result, and it does not measure which combinations of conditions were exercised.
+- The 52 non-test lines that no test executes are: in `src/bin/s3rm/main.rs`, the branches that exit with code 3 after warnings, exit with code 101 after a panic, handle a declined prompt, and handle a failed completion-script write (16 lines); in `src/pipeline.rs`, the handling of a panicking terminator or supervisor task, one branch that records a delete worker stopped on request, and log statements (14 lines); and 22 lines in eight other files (stderr flush, failure to install the Lua timeout hook, the two placeholder callbacks, a second cancellation check after a retry sleep, and unexpected channel errors).
+- None of the 52 lines is part of a filter, the listing code, the batch-response reconciliation, the dry-run branch, the `--max-delete` check or the confirmation check.
+
+#### What the tests verify
+
+- **E2E tests check the bucket, not only the counters.** Almost all of the 144 E2E tests upload real objects, run the pipeline, and then list the bucket again with a separate client and compare. Examples: after a dry-run, all 20 objects are still present; with `data/`, `data-archive/` and `other/` in one bucket, deleting `data/` leaves 3 and 4 objects in the other two, in both batch and single mode; a 5,000-object hierarchy deleted under one sub-prefix leaves exactly the other 2,500.
+- **Version-level checks.** The keep-latest-only tests record every version ID and check each one afterwards, including a run with 1,000 keys × 2 versions and 8 workers. Tests on versioning-suspended buckets check that `--delete-all-versions` leaves the version listing empty.
+- **Delete markers under filters.** Tests with size, content-type, metadata and tag filters on versioned buckets check that the run does not stop and that the markers are still present.
+- **Failures produced by real S3.** A bucket policy denies deletion under one prefix; the tests check that the 10 permitted objects are gone, the 10 protected ones remain, and that `--warn-as-error` turns the result into an error, in batch and single mode. An `--if-match` test overwrites 3 of 10 objects between listing and deletion and checks that exactly those 3 keys remain.
+- **Dry-run in unit tests.** A recording mock asserts zero `DeleteObject` and zero `DeleteObjects` calls in batch, single and versioned modes.
+- **Batch-response reconciliation.** Unit tests cover missing entries, entries for keys that were not requested, entries without a key, contradictory entries, mixed error codes and version-ID mismatches, and assert that no retry is issued for anything but a submitted object.
+- **Listing.** Tests drive the real AWS SDK client through an in-memory HTTP layer and compare the exact set of keys produced for multi-page and parallel listings, so a duplicated or missing key fails the test. Truncation without a token and repeated tokens are tested as errors.
+- **Process behaviour.** Tests run the compiled binary: exit code 2 for invalid targets and for a non-terminal run without `--force`; no panic when stdout or stderr is a closed pipe; exit code 130 when SIGINT arrives during listing, batch deletion, single deletion and versioned deletion (against a local fake S3 server).
+- **Property tests.** 58 `proptest` blocks. Those that exercise non-test code check, among other things, that only `yes` is accepted, that each size, time and regex filter agrees with an independent calculation (including negative sizes and delete markers), that keep-latest-only depends only on the latest flag, and that access-key masking does not reveal the middle of an ASCII key.
+
+#### What the tests do not establish
+
+- **The test count overstates the number of tests of the tool itself.** At least 151 of the 1,082 library tests exercise the test doubles (mock storage and similar helpers) rather than non-test code: 80 of the 138 tests in `src/pipeline.rs`, 37 in `src/property_tests/`, 26 in `src/lister.rs` and `src/filters/mod.rs`, and 8 in `src/deleter/tests.rs`. A further group of property and unit tests set a field and read it back, or assert a constant.
+- **One property test cannot fail.** `test_lister_emits_exactly_storage_objects` in `src/property_tests/filter_properties.rs` discards the result that carries its assertions.
+- **`--max-delete` is tested weakly.** The E2E tests use `--batch-size 1` and assert an exact count only on the statistics; the bucket check is "at least N remain". The unit tests assert only an upper bound. No test runs `--max-delete` with several workers and a batch size above 1.
+- **Nothing checks how many objects are deleted after Ctrl+C.** The SIGINT tests assert the exit code and, in dry-run only, that zero delete requests were served. They run on Unix only; Ctrl+C on Windows has no test.
+- **Not tested at process level:** exit code 3, exit code 101, and accepting or declining the prompt on a real terminal. The prompt is tested through its reader (with pipes) and through the decision logic (with a mock), not both together on a terminal.
+- **No test sets an environment variable** to supply an option.
+- **Not covered by any E2E test:** a prefix without a trailing slash next to a sibling with the same leading characters, non-ASCII keys, Object Lock, MFA delete, throttling or 5xx responses from S3, `--if-match` mismatch in batch mode, and `--filter-delete-marker-only` on a suspended bucket.
+- **Retry, timeout and rate-limit options** are tested only for being accepted and for the run still succeeding; no test injects a fault or measures a rate.
+- **Timing.** Eight pipeline tests depend on real-clock sleeps or margins; the shutdown grace period they exercise is 200 ms in tests and 3 s otherwise.
+- **CI.** The CI workflow runs the unit, property and CLI tests on Linux, macOS and Windows. It does not run the E2E suite.
 
 #### Findings and known limitations
 
-None of the items below is a way for s3rm to delete objects outside the requested target. They are the things I would want to know before running it in production.
+None of these is a way for s3rm to delete objects outside the bucket and prefix the operator named. Some of them can cause an object inside the target to be deleted when the operator expected it to be kept. `--dry-run` shows the selection in every such case except the race in item 6.
 
-- **Environment variables can flip safety flags.** Clap's `env` support is enabled on `FORCE`, `DRY_RUN`, `DELETE_ALL_VERSIONS`, `MAX_DELETE`, `KEEP_LATEST_ONLY`, `FILTER_DELETE_MARKER_ONLY`, `IF_MATCH`, the `FILTER_*` options, and the `ALLOW_LUA_*` options. `TARGET` was removed in v1.5.0 and a unit test pins that. A stray `FORCE=true` in a CI environment still silently skips the confirmation prompt. Keep automation environments clean of these names.
-- **Prefixes are raw S3 prefixes.** `s3://bucket/logs` matches `logs/`, `logs-old/`, and `logs.txt`. The README states that no trailing slash is added, and the prompt shows the prefix exactly as typed, but the operator has to notice.
-- **Batch fallback with a missing key** (`src/deleter/batch.rs`). When `DeleteObjects` reports a per-object error, the code takes `err.key().unwrap_or("unknown")` and, for retryable codes, retries that key with `DeleteObject`. AWS S3 always populates `Key` in the error element, so this is unreachable in practice, but a malformed response from a non-AWS endpoint would make the tool issue a delete for an object literally named `unknown`. The fallback should be skipped when `Key` is absent. *Update (after v1.7.0): fixed. Batch response entries are now matched against the submitted objects, and the fallback only ever uses the identity of a submitted object (its key, version ID and ETag). An entry only applies to submitted objects with the same key, and an error entry without a usable key only to submitted objects the response does not mention at all, in each case only when the response determines the outcome unambiguously; otherwise the entry is logged and ignored, and the affected objects are reported as failed (`NotReported`) without a retry.*
-- **Supervisor tasks are not joined.** Only the terminator is awaited; each stage's supervisor records `has_error` after the inner task finishes. In theory the pipeline can return before a supervisor has recorded its error. The window is far smaller than the channel-drain and callback work that follows, and the CLI's progress indicator adds up to 50 ms on top, so I consider it theoretical, and it affects reporting only, not what gets deleted. *Update (after v1.7.2): fixed. `run()` now waits for every stage supervisor before it returns, so a stage failure is always recorded by the time `has_error()` can be read. After a cancellation the wait is bounded: a stage still running 3 seconds later is aborted, or somewhat later while a delete worker is still reporting results or has not yet reached a point where it can stop (see the next item and the one on a second Ctrl+C).*
-- **Cancellation cannot recall an in-flight request.** After Ctrl+C or `--max-delete`, a `DeleteObjects` request that was already sent completes, so up to one batch per worker may still be deleted after the cancel. Buffered but unsent objects are dropped. A worker that has received the response is left to report it, however long the batch takes, unless no delete worker reports anything for 3 seconds (a blocked event callback; the check is shared by the workers, so a stuck worker is waited for as long as another one is still reporting). A request still in flight 3 seconds after the cancel (including one the SDK is retrying) is abandoned: S3 may still carry it out, but its result is not reported. In both of these cases the run is flagged with a warning (`has_warning()`), because its statistics may be incomplete. Cancellation does not set the flag by itself: a cancelled run whose stages all stopped on their own is flagged only if something else set it (exceeding `--max-delete` does, and so does a failed deletion), so do not rely on the flag to detect a cancellation.
-- **Time-of-check to time-of-use.** An object overwritten between listing and deletion is deleted in its new state unless `--if-match` is used, which is opt-in; an object whose listing entry carries no ETag gets no condition.
-- **Parallel-listing concurrency is loosely bounded.** A listing task releases its semaphore permit before spawning sub-prefix tasks and then keeps paging its own prefix without one, so the number of concurrent list requests can exceed `--max-parallel-listings` by the number of paging parents. This affects request rate, not correctness.
-- **Library API notes.** `Config::for_target()` sets `force = true` and performs no CLI-level validation; the runtime prerequisite checks catch the dangerous combinations but not, for example, rate limit versus batch size. The stats channel is unbounded, so a caller that neither reads nor closes it accumulates messages in memory (the doc comment says the pipeline "stalls"; it actually grows). `close_stats_sender()` avoids both.
-- **Listings do not request `EncodingType=url`** (`src/storage/s3/mod.rs`). A key containing characters that are illegal in XML 1.0 makes the list response unparseable, so every run over that prefix aborts, including the run that would delete the offending key. Anyone with `PutObject` on the bucket can create such a key. This is a denial of service against the tool, not an over-deletion, and the fix is to request URL encoding and decode keys before use.
-- **A second Ctrl+C is ignored.** The handler waits for one SIGINT, cancels the token, and exits; tokio keeps the signal registration for the life of the process, so a second Ctrl+C no longer terminates it. Stages that have not stopped 3 seconds after the cancel are aborted (later while a delete worker is still reporting the results of a finished request, as described above, or for up to 3 more seconds if one has not yet reached a point where it can stop), so a stalled network no longer hangs the shutdown; a callback that blocks its thread cannot be aborted, but the run stops waiting for it after a further 3 seconds and drops the completion events it cannot deliver. If the shutdown hangs anyway, use SIGTERM or `kill`.
-- **Access-key masking slices by byte.** The masking helper used in `Debug` output takes the first and last four *bytes* of the key, so a non-ASCII access key would panic at `-vvv` when the config is trace-logged. AWS access keys are ASCII, so this is cosmetic, but it should use character boundaries.
-- **Deliberate escape hatches.** `--allow-lua-unsafe-vm` removes the sandbox entirely, and the Lua timeout hook cannot interrupt a blocking native call once one is allowed.
-- **Storage-layer `expect()`s** on the client `Option` and the listing semaphore panic (exit 101) if their initialisation invariants are ever broken. That is the right failure direction, but it is abnormal termination rather than a clean error.
-- **History matters.** v1.4.0 fixed two real correctness defects in this codebase: versioning-suspended buckets were misclassified as non-versioned, and delete markers fed to attribute filters could abort a run or resurrect hidden objects. Both were found by review, fixed conservatively, and pinned with live-S3 regression tests that I read. That is the right process, but it is evidence that bugs existed, not that none remain.
+**Things an operator can get wrong**
+
+1. **Environment variables set options, including safety options.** Every option except the target and `-v`/`-q` can be set by an environment variable with an unprefixed name (`FORCE`, `DRY_RUN`, `DELETE_ALL_VERSIONS`, `MAX_DELETE`, `FILTER_*`, …), as documented above. `FORCE=true` in the environment skips the prompt; `DELETE_ALL_VERSIONS=true` turns a recoverable delete on a versioned bucket into a permanent one. Boolean variables accept only `true` or `false`.
+2. **Prefixes are plain string prefixes.** `s3://bucket/logs` selects `logs/`, `logs-old/` and `logs.txt`. No trailing slash is added, as documented above.
+3. **Key regexes are unanchored.** `--filter-include-regex tmp` matches every key that contains `tmp`.
+4. **Metadata and tag filters match against percent-encoded text.** Before matching, metadata values and tag keys and values are URL-encoded (`format_metadata` and `format_tags` in `src/deleter/mod.rs`). A pattern that contains a character that gets encoded (for example `/` or a space) does not match the stored text. With an exclude filter this means the object is not excluded and is deleted. The option help does not mention the encoding.
+5. **The prompt does not show filters or `--delete-all-versions`.** It shows only the target.
+6. **An object can change between listing and deletion.** Without `--if-match` it is deleted in its new state. `--if-match` is opt-in, cannot be combined with `--delete-all-versions`, and sends no condition for an object whose listing entry has no ETag (Amazon S3 always returns one).
+
+**Behaviour at limits and on interruption**
+
+7. **`--max-delete` can stop below the limit.** When the limit is crossed, only the worker that crossed it sends the objects it had already queued; the other workers drop theirs without a per-object log line. With several workers and a batch size above 1, the number deleted can be anywhere from zero to the limit. The limit counts versions individually and also counts in dry-run. The object that crosses the limit is reported as a failure in the event stream and progress statistics but not in `get_deletion_stats()`. The run ends with exit code 3.
+8. **A request already sent cannot be recalled.** After Ctrl+C or `--max-delete`, each worker's in-flight `DeleteObjects` request (up to 1,000 objects) still completes. A request that has not returned 3 seconds after the cancellation is abandoned: S3 may still carry it out, the result is not reported, and the run is flagged with a warning.
+9. **A failed `DeleteObjects` request leaves that batch's outcome unknown.** If the request fails as a whole after the SDK's retries (for example a timeout), the run stops with exit code 1, but the objects in that batch are not listed individually and may or may not have been deleted.
+10. **Single-object mode behaves differently on errors.** With `--batch-size 1` (the CLI default for Express One Zone), every failed `DeleteObject`, including an authentication or network failure, is a per-object warning and the run continues through all remaining objects. `--force-retry-count` has no effect in this mode.
+11. **A second Ctrl+C is ignored.** Shutdown after the first is bounded (3 seconds, then up to 3 more), except that a user callback that blocks its thread cannot be interrupted. s3rm sets no request timeout unless one is configured.
+
+**Defects found**
+
+12. **Panic on a non-ASCII access key at `-vvv`.** `mask_access_key` (`src/types/mod.rs`) slices by byte. The assessor reproduced it: `--target-access-key 'aéééé' -vvv` exits with code 101 before any request is sent. AWS access keys are ASCII, so this does not affect normal use.
+13. **Panic on an incomplete listing entry.** `S3Object::key()`, `size()` and `last_modified()` panic if the field is missing. Amazon S3 always returns these fields. With an endpoint that omits `Size` or `LastModified`, the first access can happen while results are being reported, after the batch has been deleted; the run then ends with exit code 101 and that batch unreported.
+14. **Documentation errors in the source.** The library documentation says the pipeline "stalls" if the statistics channel is not read or closed; the channel is unbounded, so it grows in memory instead. The filter-order comment in `src/pipeline.rs` is misnumbered. The "no TTY" error message is also shown when the cause is JSON logging.
+
+**Not verified**
+
+15. **Keys with unusual characters.** Listings do not request `EncodingType=url`. No test covers keys that contain control characters or other characters that XML 1.0 cannot represent, and the behaviour for such keys was not verified.
+16. **S3-compatible storage.** Nothing in the test suite runs against a non-AWS service. The loop guard in listing compares only with the previous token, so an endpoint that alternates between two tokens would not be detected.
+17. **Parallel-listing concurrency** can exceed `--max-parallel-listings`, because a task that has started sub-prefix tasks continues paging without holding a permit. This affects request rate only.
+
+**Library use**
+
+18. `Config::for_target()` sets `force = true` and performs none of the CLI's validation. `worker_size = 0` produces a run that deletes nothing and reports no error. Declining the prompt through `run()` sets `has_error()`. `get_deletion_stats()` always returns a zero duration. `--delete-all-versions` on a bucket that was never versioned is silently treated as a normal delete.
+
+**Lua**
+
+19. The default sandbox removes the `os` and `io` libraries and C-module loading; the tests check `os.execute` and `io.open`. `--allow-lua-os-library` and `--allow-lua-unsafe-vm` remove these restrictions. The timeout cannot interrupt a blocking native call. An error in an event script is logged and the run continues.
+
+**History**
+
+20. The changelog and the regression tests record real correctness defects that existed in earlier releases and were fixed: a malformed batch response could trigger a delete of a key that was not selected (fixed in 1.7.1); fallback deletes could be issued after a cancellation, `run()` could return before a stage failure was recorded, and a Lua filter returning `0` or `"false"` deleted the object (all fixed in 1.8.0); versioning-suspended buckets and delete markers under attribute filters were handled incorrectly in earlier versions. That is evidence that defects have existed in this codebase, and it is not evidence that none remain.
 
 #### Overall assessment
 
-For the operator-mistake risk, s3rm's defenses are layered and, more importantly, they are enforced in code paths that I could trace end to end: the exact-`yes` prompt with a whole-bucket warning, a dry-run branch that structurally cannot reach the deleter, a non-interactive refusal, a pre-admission `--max-delete` cap that cannot be overshot, Express One Zone auto-detection, and prerequisite checks that also protect library callers. For the software-bug risk, the design consistently chooses the safe side when information is missing or an API misbehaves: filters skip rather than delete, attribute lookups cancel rather than guess, delete markers are excluded whenever a filter cannot describe them, and every stage is panic-isolated.
+**Is s3rm reliable?** For readers who are not software engineers, the answer has three parts.
 
-The test suite is unusually direct for a deletion tool. Rather than mocking S3 and asserting on call counts alone, the 141 E2E tests upload real objects, run the real pipeline, and then list the bucket to check what is actually left, often down to individual version IDs. The failure-path tests use a real bucket policy to produce genuine `AccessDenied` responses. The CLI's exit codes, including the 130 on Ctrl+C, are verified by driving the real binary. Combined with the property tests and 98%+ coverage across regions, functions, and lines, very little behaviour that decides whether an object is deleted goes untested.
+*What can be said.* For its central job on Amazon S3 — delete the objects the operator selected, nothing outside the named bucket and prefix, and nothing at all in dry-run — a complete read of the code found no defect, and these behaviours are checked by tests that run against real Amazon S3 and then inspect what is left in the bucket. When the tool is missing information or S3 returns something unexpected, the code is written to skip the object or stop, not to delete. When something fails, the tool reports it through its exit code. On this evidence, s3rm v1.8.0 does what it says for that central job.
 
-Testing cannot prove the absence of bugs, and the findings above list the residual risks I found: environment-variable overrides, raw prefix semantics, one defensive gap in the batch fallback, the missing `EncodingType=url` on listings, a one-shot Ctrl+C handler, and the inherent listing-to-deletion race. None of them lets the tool delete outside the target the operator named. Used with `--dry-run` first, a clean environment, a deliberately chosen prefix, and `--if-match` where overwrites are possible, s3rm v1.6.2 is, in my assessment, a trustworthy tool for its purpose.
+*What cannot be said.* It cannot be said that s3rm has no defects. This review found two that crash the program in unusual situations (items 12 and 13), several behaviours that can surprise an operator (items 1 to 11), and gaps in the tests. Earlier releases contained real defects that were only found later. The review itself was done by an AI, the E2E tests were not re-run for it, and no amount of testing proves that software is free of errors. Behaviour on S3-compatible services other than Amazon S3 is untested. How the tool behaves over long use in many different environments cannot be judged from the source code.
+
+*What this means in practice.* Deletion from a bucket without versioning cannot be undone, so the result depends on the operator as well as on the tool. The findings above point to the same few precautions:
+
+- Run the exact command with `--dry-run` first and read the list. Dry-run uses the same selection code as a real run, and it exposes every selection surprise listed above except an object that changes in between.
+- Write the prefix with its trailing slash, and check that no environment variable named after an option (for example `FORCE`) is set.
+- Enable bucket versioning for data that matters, and do not combine it with `--delete-all-versions` unless permanent removal is intended.
+- Treat `--max-delete` as an upper limit, not as an exact count.
+- Check the exit code. Anything other than 0 means the run did not complete cleanly.
+
+Used this way on Amazon S3, the assessor found no reason in the code or the tests to expect s3rm v1.8.0 to delete something the operator did not select. Used without a dry-run, with a hastily written prefix or filter, the tool will delete exactly what was typed, and it cannot protect the operator from that.
 
 </details>
 

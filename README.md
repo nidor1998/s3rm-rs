@@ -95,7 +95,7 @@ This demo shows Express One Zone deleting approximately 34,000 objects per secon
 - [Library API](#library-api)
 - [About testing](#about-testing)
 - [Fully AI-generated (human-verified) software](#fully-ai-generated-human-verified-software)
-    * [Quality verification (by AI self-assessment, v1.6.2)](#quality-verification-by-ai-self-assessment-v162)
+    * [Quality verification (by AI self-assessment, v1.8.0)](#quality-verification-by-ai-self-assessment-v180)
     * [AI assessment of safety and correctness (by Claude, Anthropic)](#ai-assessment-of-safety-and-correctness-by-claude-anthropic)
     * [AI assessment of safety and correctness (by Codex)](#ai-assessment-of-safety-and-correctness-by-codex)
     * [AI assessment of safety and correctness (by Gemini)](#ai-assessment-of-safety-and-correctness-by-gemini)

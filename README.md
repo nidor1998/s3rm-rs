@@ -1376,39 +1376,62 @@ Used this way on Amazon S3, the assessor found no reason in the code or the test
 <details>
 <summary>Click to expand the full AI assessment</summary>
 
-> Assessment date: September 13, 2026 (Asia/Tokyo)
->
-> LLM: OpenAI Codex; Model: GPT-6; Effort: high (whole-source assessment).
->
-> Assessed revision: `v1.6.2-5-gffe8b19`. I examined the complete source tree (94 Rust files including `build.rs`, plus two Lua examples), the manifest, and the supplied coverage artifacts. This assessment was made from the code and test evidence, without using another AI assessment as a reference.
+**Reviewed December 17, 2026 (Asia/Tokyo) · s3rm-rs 1.8.0 · revision `9edc74e`**
 
-#### Verdict
+#### Can I rely on it?
 
-The normal CLI path has meaningful protection against accidental deletion, but I cannot give the implementation an unconditional safety or correctness endorsement. In particular, a malformed `DeleteObjects` error response from an S3-compatible endpoint can cause its retry fallback to issue a **new `DeleteObject` request for a key that was never selected**. There are also definite library API defects and a race in completion reporting. These findings matter even though the local test suite passes with all features enabled.
+**For routine cleanup of files that are not changing, the evidence supports relying on s3rm when the storage service lists the files accurately.** The tool cannot guarantee that it will delete exactly what a preview showed. It has no undo operation.
 
-#### Safeguards verified in code
+For example, a preview of `logs/` might show ten files. If someone adds an eleventh before the real run, that file can be deleted too. Even with `--if-match`, the real run uses information from its own listing. It never compares that listing with the preview.
 
-- A real deletion requires `--force` or an interactive, exact `yes` confirmation. Without `--force`, non-TTY execution and JSON logging are refused; an empty prefix receives a whole-bucket warning (`src/safety/mod.rs`).
-- Dry-run follows the listing and filtering path but constructs simulated delete results before the backend call, so the reviewed dry-run path makes no S3 delete request (`src/deleter/mod.rs:485`). The reported deleted count in this mode is simulated.
-- Listings pass the configured prefix to S3. Key, size, time, version, and callback filters compose before deletion; attribute filters exclude delete markers. Failed attribute API calls cancel except for not-found objects. An absent attribute rejects an include regex but passes an exclude regex (`src/storage/s3/mod.rs`, `src/filters/`, `src/deleter/mod.rs`).
-- The shared `--max-delete` counter admits at most the configured number of eligible entries before batching (`src/deleter/mod.rs:203`). It is an upper bound on attempted entries, not a promise that exactly that many deletions complete. Versioned entries count separately.
-- Runtime checks also protect direct library callers from the main incompatible versioning modes. A missing `is_latest` flag retains the entry in keep-latest mode; suspended buckets are treated as versioned (`src/pipeline.rs:228`, `src/types/mod.rs:151`, `src/storage/s3/mod.rs:863`).
+#### What controls the scope of deletion?
 
-#### Findings that limit the verdict
+- **Confirmation.** The [confirmation prompt](src/safety/mod.rs#L226) displays the target and distinguishes a whole bucket from a prefix. It accepts lowercase `yes` after trimming whitespace. If either input or output is not a terminal, deletion requires force mode. Both `--force` and the `FORCE` environment variable can enable it. Declining the prompt exits with code 0 without deleting anything.
+- **Selection.** The CLI passes the prefix literally to S3, which [matches the beginning of each key](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html). `logs` also matches `logs-old/file`, while `logs/` excludes it. An empty prefix lists the whole bucket. The pipeline applies enabled filters before counting candidates. A dry run still lists objects, reads attributes when needed and runs callbacks. Its deletion totals count simulated results.
+- **Limits.** Workers [share one counter](src/deleter/mod.rs#L382) for `--max-delete`. Each matching object, version or delete marker takes a slot before the request succeeds or fails. The next candidate over the limit triggers a warning and cancellation. Fewer than the limit may be deleted, and parallel workers can select a different subset on another run.
+- **Versions.** With S3 Versioning enabled, an ordinary delete adds a marker that hides the object. `--delete-all-versions` can [permanently remove individual versions](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html). In this mode the pipeline lists versions for both enabled and suspended buckets. On an unversioned bucket it falls back to ordinary deletion unless a version-only filter requires it to stop. `--keep-latest-only` preserves entries marked latest, including delete markers, and treats a missing latest flag as latest. A retained marker can leave the key hidden after older copies are gone.
 
-1. **Batch retry can escape the selected key set if the endpoint returns a malformed response.** For a retryable per-key error, `BatchDeleter` uses the response's `key`, or the literal `unknown` when it is absent, in a new `DeleteObject` request without checking membership in the submitted batch (`src/deleter/batch.rs:188`). A wrong key could therefore be deleted in the same bucket, outside the requested prefix and `--max-delete` admission set. This requires an incorrect or untrusted S3 response; the normal AWS response contract is an important trust assumption. Batch success/error entries are likewise not reconciled against the submitted identifiers. *Update (after v1.7.0): fixed; response entries are now reconciled against the submitted objects, a key that was not submitted is never deleted or reported, and a submitted object the response does not mention is reported as failed (`NotReported`).*
-2. **`Config::for_target()` cannot run a real S3 operation as supplied.** It inherits `target_client_config: None`; storage then has no client and listing panics at `S3 client not initialized` (`src/config/mod.rs:130`, `src/storage/s3/mod.rs:55`). The CLI config builder supplies a client. Manually setting `filter_callback_lua_script` on a `Config` also does not register that callback; registration occurs during CLI-argument conversion (`src/config/args/mod.rs:783`). *Update (after v1.7.0): `Config::for_target()` and `Config::default()` now set `target_client_config` to `ClientConfig::default()`, so the client-config part of this finding is fixed.*
-3. **Public duration reporting is wrong.** `DeletionPipeline::get_deletion_stats()` returns a snapshot whose `duration` is always zero (`src/pipeline.rs:207`, `src/types/mod.rs:228`). The CLI indicator and callback statistics measure time separately.
-4. **Pipeline status can race completion.** The lister, filter, and deletion supervisors are detached; `execute_pipeline()` joins only the terminator (`src/pipeline.rs:296`). Output channels can close before a supervisor records an error or panic, allowing a completion event or exit-state check to miss that failure.
-5. **Conditional deletion is conditional on having an ETag.** With `--if-match`, a listed object without an ETag is sent without a condition (`src/deleter/single.rs:36`, `src/deleter/batch.rs:154`). Even with an ETag, listing and deletion are separate operations, and previously completed deletions cannot be rolled back. `FORCE` and other flags may also be supplied by the process environment through clap.
+#### What happens if a file changes or the listing is wrong?
 
-#### Verification and its limits
+By default, a delete by key can remove a replacement uploaded after listing. With `--if-match`, the client sends the ETag from the listing when available, including on individual retries. [Amazon S3 rejects a conditional delete if the current ETag differs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html). The pipeline rejects combining `--if-match` with `--delete-all-versions`.
 
-`cargo test --locked --offline --all-features --all-targets` passed **1,006 tests**; all **15 doctests** passed. `cargo clippy --locked --offline --all-features --all-targets -- -D warnings` and `cargo fmt --all -- --check` passed. With default features disabled, **906 of 907 library tests passed**: `test_lua_script_path_existing_file_accepted` expects a Lua-only option although `lua_support` removes it (`src/property_tests/cross_platform_properties.rs:335`). That is a feature-matrix test defect.
+I ran the CLI against a local mock service with dummy credentials and recorded the requests. A dry run issued a listing and no delete. With `--keep-latest-only`, a version marked latest also produced no delete. The following tests deliberately supplied incomplete or incorrect listings. They show how the client responds to bad input. They do not establish that Amazon S3 returned such data.
 
-The supplied `llvm-cov-report.txt` and `lcov.info` agree on **98.34% region coverage (19,318/19,645), 98.25% function coverage (1,569/1,597), and 98.41% line coverage (13,922/14,147)**. They cover 63 source files and include test code; branch coverage is not reported. The safety prompt module has only **66.17% line coverage**. Coverage shows exercised lines, not that the relevant assertions prove safe deletion.
+| Listing supplied by the mock | Request the CLI sent |
+|---|---|
+| The requested prefix was `logs/`, but the service returned `other/a`. | The batch delete included `other/a`. The client did not recheck the prefix. |
+| The listing omitted the ETag with `--if-match` enabled. | Both single and batch deletes omitted the condition. |
+| A version marked noncurrent had no version ID, with `--delete-all-versions --keep-latest-only` enabled. | The batch requested deletion by key alone. It did not identify the older version. |
 
-The source tree contains **141 live-AWS E2E tests in 18 gated files**. Their cases cover real bucket state after dry-run, filtering, prefix boundaries, versioning, pagination, partial failures, optimistic locking, and concurrency. I inspected their source but did not run them: the ordinary test command excludes `cfg(e2e_test)`, and these cases need AWS credentials and create/delete buckets. The supplied coverage artifacts were evaluated, not regenerated during this assessment.
+The relevant code is in [listing](src/storage/s3/mod.rs), [object attributes](src/types/mod.rs), [single deletion](src/deleter/single.rs) and [batch deletion](src/deleter/batch.rs).
+
+#### Can I tell whether the job finished?
+
+The [batch response handler](src/deleter/batch.rs) checks individual results. If a batch response contains neither successes nor errors, the handler counts all requested entries as failed. It retries selected temporary errors individually. A failed batch request stops the pipeline, while individual failures normally allow other deletions to continue.
+
+The [CLI](src/bin/s3rm/main.rs) returns 3 for a pipeline warning without an error or interrupt. `--warn-as-error` promotes pipeline warnings to errors. Some warnings only appear in logs. For example, if evaluating a [key exclusion pattern](src/filters/exclude_regex.rs) fails, the filter skips the object without setting the pipeline warning flag.
+
+Listing, filtering and deletion overlap. A later error or Ctrl+C cannot reverse earlier deletions. A request already sent may take effect even if the client stops waiting. The [pipeline](src/pipeline.rs) warns when it aborts stalled stages, and totals can then be incomplete. It does not list the bucket again to verify the final contents.
+
+**Library users should check how filters are installed.** [`Config::for_target`](src/config/mod.rs) enables force mode and leaves dry run off. Assigning a Lua script path to that configuration alone does not install a filter. The [argument builder](src/config/args/mod.rs) loads and registers scripts, and the pipeline checks the registered callback. Without registration, the intended Lua restriction is absent. The CLI executes top-level Lua code during configuration, before confirmation, including on a dry run.
+
+#### Evidence and limits
+
+I reviewed the complete project source, including all 95 Rust files across `src/`, `tests/`, the library example and `build.rs`, plus both Lua examples. I checked the manifest and build settings. The review covers this revision of the project and does not audit the implementation of its dependencies.
+
+- **Local execution.** `cargo test --all-features --locked --offline --quiet` passed **1,156 tests** on macOS after the process had access to the system certificate store. These comprised 1,082 library tests, 43 binary tests, 16 CLI integration tests and 15 documentation tests. The suite includes generated inputs, simulated service failures, cancellation and process exit checks.
+- **End-to-end tests.** I ran Clippy on all targets with all features and `--cfg e2e_test` enabled. It passed. I did not run the 144 gated tests in 18 files against AWS. They include checks of remaining keys and versions, partial access denial, and a [test that overwrites three of ten objects after listing](tests/e2e_optimistic.rs#L166) and expects those three to remain.
+
+The supplied `lcov.info` combines unit and end-to-end coverage. Its 64 source records include test code. Summing the per-file summaries and counting the individual records give different results.
+
+| Coverage measure | Per-file summaries | Individual records with a positive count |
+|---|---:|---:|
+| Lines | 16,480 / 16,660 (98.92%) | 15,530 / 15,663 (99.15%) |
+| Functions | 1,820 / 1,849 (98.43%) | 2,512 / 2,726 (92.15%) |
+
+The per-file summaries use `LH/LF` and `FNH/FNF`. The individual counts use `DA` and `FNDA`. The file provides no separate rates for each suite, no measured branches and no test pass/fail record. Coverage measures which code ran. It cannot tell a user the probability of losing the wrong file.
+
+**Conclusion.** s3rm is reliable for the routine cleanup cases exercised by the local tests. Its safeguards alone are insufficient to protect irreplaceable files. A preview cannot freeze the list of files, and a successful exit cannot establish that only the intended files are gone. Restrict deletion permissions to the intended target, keep a recoverable copy outside that scope and check what remains after the run.
 
 </details>
 

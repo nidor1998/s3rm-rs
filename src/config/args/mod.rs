@@ -129,11 +129,11 @@ pub struct CLIArgs {
     // General options
     // -----------------------------------------------------------------------
     /// List objects that would be deleted without actually deleting them
-    #[arg(short = 'd', long, env, default_value_t = DEFAULT_DRY_RUN, conflicts_with = "force", group = "no_confirmation_prompt", help_heading = "General")]
+    #[arg(short = 'd', long, default_value_t = DEFAULT_DRY_RUN, conflicts_with = "force", group = "no_confirmation_prompt", help_heading = "General")]
     pub dry_run: bool,
 
     /// Skip the confirmation prompt before deleting
-    #[arg(short = 'f', long, env, default_value_t = DEFAULT_FORCE, group = "no_confirmation_prompt", help_heading = "General")]
+    #[arg(short = 'f', long, default_value_t = DEFAULT_FORCE, group = "no_confirmation_prompt", help_heading = "General")]
     pub force: bool,
 
     /// Hide the progress bar
@@ -402,7 +402,7 @@ Delete markers have no size and are excluded from deletion when this filter is a
     pub worker_size: u16,
 
     /// Objects per batch deletion request (1-1000; 1 uses single-object deletion)
-    #[arg(long, env, default_value_t = DEFAULT_BATCH_SIZE, value_parser = clap::value_parser!(u16).range(1..=1000), help_heading = "Performance")]
+    #[arg(long, default_value_t = DEFAULT_BATCH_SIZE, value_parser = clap::value_parser!(u16).range(1..=1000), help_heading = "Performance")]
     pub batch_size: u16,
 
     /// Number of concurrent listing operations
@@ -528,7 +528,7 @@ Delete markers have no size and are excluded from deletion when this filter is a
     // Advanced options (same as s3sync)
     // -----------------------------------------------------------------------
     /// Use ETag-based conditional deletion to prevent race conditions
-    #[arg(long, env, default_value_t = DEFAULT_IF_MATCH, conflicts_with = "delete_all_versions", help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_IF_MATCH, conflicts_with = "delete_all_versions", help_heading = "Advanced")]
     pub if_match: bool,
 
     /// Treat warnings as errors (exit code 1 instead of 3)

@@ -1970,3 +1970,25 @@ fn config_rejects_event_lua_script_that_does_not_compile() {
         "unexpected error: {err}"
     );
 }
+
+// These option names are too generic to be read from the environment: a variable such as
+// FORCE, DRY_RUN or BATCH_SIZE may be set by a shell, a CI system or another tool for an
+// unrelated purpose, and would silently change what s3rm does.
+#[test]
+fn generic_option_names_are_not_read_from_env() {
+    use clap::CommandFactory;
+
+    const NO_ENV_OPTIONS: [&str; 4] = ["dry_run", "force", "batch_size", "if_match"];
+
+    let command = CLIArgs::command();
+    for name in NO_ENV_OPTIONS {
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == name)
+            .unwrap_or_else(|| panic!("option {name} not found"));
+        assert!(
+            arg.get_env().is_none(),
+            "option {name} must not be read from an environment variable"
+        );
+    }
+}

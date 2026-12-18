@@ -694,6 +694,39 @@ fn config_express_onezone_defaults_batch_to_1() {
     assert_eq!(config.batch_size, 1);
 }
 
+// An access point for a directory bucket (`--xa-s3`) reaches Express One Zone
+// objects too, so it gets the same defaults as the bucket name itself.
+#[test]
+fn config_express_onezone_access_point_defaults_batch_to_1() {
+    let args = vec!["s3rm", "s3://myap--usw2-az1--xa-s3/prefix/"];
+    let cli = parse_from_args(args).unwrap();
+    let config = Config::try_from(cli).unwrap();
+    assert_eq!(config.batch_size, 1);
+}
+
+#[test]
+fn config_express_onezone_access_point_with_parallel_listings_keeps_batch_size() {
+    let args = vec![
+        "s3rm",
+        "s3://myap--usw2-az1--xa-s3/prefix/",
+        "--allow-parallel-listings-in-express-one-zone",
+    ];
+    let cli = parse_from_args(args).unwrap();
+    let config = Config::try_from(cli).unwrap();
+    assert_eq!(config.batch_size, 200);
+}
+
+// Only the exact suffix counts.
+#[test]
+fn config_access_point_like_names_keep_default_batch_size() {
+    for bucket in ["bucket-xa-s3", "bucket--xa-s3s", "bucket--xa-s3-extra"] {
+        let target = format!("s3://{bucket}/prefix/");
+        let cli = parse_from_args(vec!["s3rm", target.as_str()]).unwrap();
+        let config = Config::try_from(cli).unwrap();
+        assert_eq!(config.batch_size, 200, "{bucket}");
+    }
+}
+
 #[test]
 fn config_express_onezone_with_parallel_listings_keeps_batch_size() {
     let args = vec![

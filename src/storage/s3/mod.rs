@@ -24,6 +24,8 @@ use crate::types::token::PipelineCancellationToken;
 use crate::types::{DeletionStatistics, S3Object, StoragePath};
 
 const EXPRESS_ONEZONE_STORAGE_SUFFIX: &str = "--x-s3";
+/// Name suffix of an access point for a directory bucket.
+const EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX: &str = "--xa-s3";
 
 /// Extracts the S3 error code and message from an AWS SDK error.
 ///
@@ -304,7 +306,8 @@ impl StorageTrait for S3Storage {
 
     async fn is_versioning_enabled(&self) -> Result<bool> {
         // Express One Zone directory buckets don't support versioning and the
-        // GetBucketVersioning API returns MethodNotAllowed for them.
+        // GetBucketVersioning API returns MethodNotAllowed for them. The same
+        // goes for an access point for a directory bucket.
         if self.is_express_onezone_storage() {
             return Ok(false);
         }
@@ -846,10 +849,13 @@ impl S3Storage {
 
 /// Check if a bucket name indicates Express One Zone storage.
 ///
-/// Express One Zone bucket names end with `--x-s3`.
+/// Express One Zone (directory) bucket names end with `--x-s3`, and the names
+/// of access points for directory buckets end with `--xa-s3`: both hold
+/// Express One Zone objects.
 /// Reused from s3sync's detection logic.
 fn is_express_onezone_bucket(bucket: &str) -> bool {
     bucket.ends_with(EXPRESS_ONEZONE_STORAGE_SUFFIX)
+        || bucket.ends_with(EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX)
 }
 
 /// Map a `GetBucketVersioning` status to whether the bucket holds versions.
@@ -927,6 +933,21 @@ mod tests {
         assert!(!is_express_onezone_bucket("my-bucket"));
         assert!(!is_express_onezone_bucket("my-bucket--x-s3-extra"));
         assert!(!is_express_onezone_bucket(""));
+    }
+
+    /// An access point for a directory bucket (`--xa-s3`) serves the same
+    /// Express One Zone objects.
+    #[test]
+    fn is_express_onezone_bucket_detects_directory_bucket_access_point() {
+        init_dummy_tracing_subscriber();
+
+        assert!(is_express_onezone_bucket("myap--usw2-az1--xa-s3"));
+        assert!(is_express_onezone_bucket("test--xa-s3"));
+
+        // Only the exact suffix counts.
+        assert!(!is_express_onezone_bucket("bucket-xa-s3"));
+        assert!(!is_express_onezone_bucket("bucket--xa-s3s"));
+        assert!(!is_express_onezone_bucket("bucket--xa-s3-extra"));
     }
 
     fn make_test_client_config() -> ClientConfig {
@@ -1023,6 +1044,19 @@ mod tests {
         let (storage, _, _) = create_test_storage(&config, None).await;
 
         assert!(storage.is_express_onezone_storage());
+    }
+
+    /// GetBucketVersioning is skipped for an access point for a directory
+    /// bucket, as it is for the bucket: no client is needed to answer.
+    #[tokio::test]
+    async fn s3_storage_directory_bucket_access_point_is_express_one_zone() {
+        init_dummy_tracing_subscriber();
+
+        let config = make_test_config("myap--usw2-az1--xa-s3", "");
+        let (storage, _, _) = create_test_storage(&config, None).await;
+
+        assert!(storage.is_express_onezone_storage());
+        assert!(!storage.is_versioning_enabled().await.unwrap());
     }
 
     #[tokio::test]

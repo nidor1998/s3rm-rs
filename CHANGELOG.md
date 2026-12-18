@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Access points for directory buckets (names ending in `--xa-s3`) are now treated as Express One Zone, like the
+  directory bucket itself (`--x-s3`). Previously such a target was handled as a general purpose bucket: parallel listing
+  stayed enabled, the batch size was not set to 1, and `--delete-all-versions` called `GetBucketVersioning`, which
+  directory buckets do not support
+
 ### Changed
 
 - [Breaking change] `--dry-run`, `--force`, `--batch-size`, and `--if-match` no longer read their values from the

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] `--dry-run`, `--force`, `--batch-size`, and `--if-match` no longer read their values from the
+  `DRY_RUN`, `FORCE`, `BATCH_SIZE`, and `IF_MATCH` environment variables. These generic variable names could be set by a
+  shell, a CI system, or another tool for an unrelated purpose and unintentionally change what s3rm does (for example,
+  `FORCE=true` skipped the confirmation prompt). These options are now set only on the command line
+
 ## [1.8.0] - 2026-12-06
 
 Bug-fix release. We've identified bugs in Fable 5.2 and fixed all major ones. This release contains a breaking change

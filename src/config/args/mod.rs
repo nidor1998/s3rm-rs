@@ -32,6 +32,8 @@ mod tests;
 // ---------------------------------------------------------------------------
 
 const EXPRESS_ONEZONE_STORAGE_SUFFIX: &str = "--x-s3";
+/// Name suffix of an access point for a directory bucket.
+const EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX: &str = "--xa-s3";
 
 const DEFAULT_WORKER_SIZE: u16 = 16;
 const DEFAULT_BATCH_SIZE: u16 = 200;
@@ -879,6 +881,9 @@ impl TryFrom<CLIArgs> for Config {
     }
 }
 
+/// A directory bucket, or an access point for one: both hold Express One Zone
+/// objects.
 fn is_express_onezone_storage(bucket: &str) -> bool {
     bucket.ends_with(EXPRESS_ONEZONE_STORAGE_SUFFIX)
+        || bucket.ends_with(EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX)
 }

@@ -174,7 +174,7 @@ S3 versioned buckets store multiple versions of each object. s3rm handles all sc
 
 s3rm supports [Amazon S3 Express One Zone](https://aws.amazon.com/s3/storage-classes/express-one-zone/), the high-performance, single-Availability Zone storage class designed for latency-sensitive workloads.
 
-s3rm automatically detects Express One Zone directory buckets (by the `--x-s3` bucket name suffix) and adjusts its behavior:
+s3rm automatically detects Express One Zone directory buckets (by the `--x-s3` bucket name suffix) and access points for directory buckets (by the `--xa-s3` name suffix) and adjusts its behavior:
 
 - Parallel listing is disabled by default for Express One Zone, because parallel listing may return in-progress multipart upload objects in this storage class.
 - You can re-enable parallel listing with `--allow-parallel-listings-in-express-one-zone` if your use case allows it.
@@ -1234,7 +1234,7 @@ A deletion tool can fail in two ways. The operator can ask for the wrong thing (
 3. **Non-interactive refusal.** When stdin or stdout is not a terminal, or JSON logging is on, a run without `--force` or `--dry-run` exits with code 2 before listing anything.
 4. **`--max-delete`.** Each object that has passed every filter increments a shared counter before it is queued for deletion, and only objects whose count is within the limit are queued. The number of objects sent for deletion therefore cannot exceed the limit, with any number of workers. The details of what happens at the limit are listed under findings.
 5. **Runtime checks that also apply to library callers** (`DeletionPipeline::check_prerequisites`). `--keep-latest-only` and `--filter-delete-marker-only` are refused without `--delete-all-versions` and on a bucket that was never versioned; `--if-match` is refused together with `--delete-all-versions`. A versioning-suspended bucket is treated as versioned.
-6. **Express One Zone.** A bucket name ending in `--x-s3` switches the CLI to single-object deletion and sequential listing and skips the versioning check.
+6. **Express One Zone.** A bucket name ending in `--x-s3`, or a directory-bucket access point name ending in `--xa-s3`, switches the CLI to single-object deletion and sequential listing and skips the versioning check.
 7. **Ctrl+C.** The signal handler is installed after the prompt, so Ctrl+C at the prompt ends the process immediately. During a run, Ctrl+C cancels all stages, unsent objects are dropped, and the process exits with code 130.
 
 #### What the code does to limit the effect of software defects

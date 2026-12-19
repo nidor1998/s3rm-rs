@@ -2046,6 +2046,12 @@ fn check_s3_target_express_onezone_access_point_arn() {
         // '?' and '#' are not valid in an access point name.
         "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/na?me--xa-s3/key",
         "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/na#me--xa-s3",
+        // ... nor in the region or the account ID.
+        "s3://arn:aws:s3express:us-ea?st-1:111111111111:accesspoint/name--use1-az4--xa-s3/dir/",
+        "s3://arn:aws:s3express:us-east-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+        "s3://arn:aws:s3express:us-ea?st-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+        // The account ID is not 12 digits.
+        "s3://arn:aws:s3express:us-east-1:1234:accesspoint/name--use1-az4--xa-s3",
     ] {
         assert_eq!(
             check_s3_target(target).unwrap_err(),

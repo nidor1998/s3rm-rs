@@ -496,10 +496,19 @@ pub(crate) fn split_bucket_and_prefix(without_scheme: &str) -> Option<(&str, &st
         && partition[3..]
             .chars()
             .all(|c| c.is_ascii_lowercase() || c == '-');
+    // The region and account ID are not used, but a malformed ARN is not a valid target.
+    let valid_region = |region: &str| {
+        !region.is_empty()
+            && region
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    let valid_account =
+        |account: &str| account.len() == 12 && account.chars().all(|c| c.is_ascii_digit());
     if arn.len() != 6
         || !valid_partition
-        || arn[3].is_empty()
-        || arn[4].is_empty()
+        || !valid_region(arn[3])
+        || !valid_account(arn[4])
         || arn[5] != "accesspoint"
     {
         return None;
@@ -1202,6 +1211,18 @@ mod tests {
             "arn:aws:s3express:us-east-1:111111111111:x:accesspoint/name--use1-az4--xa-s3",
             "arn:AWS:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
             "arn:gcp:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            // The region is not lowercase letters, digits and hyphens.
+            "arn:aws:s3express:us-ea?st-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-ea#st-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:US-EAST-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us east 1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            // The account ID is not 12 digits.
+            "arn:aws:s3express:us-east-1:not#an-account:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:11111111111?:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:11111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:1111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:11111111111a:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:１１１１１１１１１１１１:accesspoint/name--use1-az4--xa-s3",
         ] {
             assert_eq!(split_bucket_and_prefix(path), None, "path: {path}");
         }
@@ -1265,6 +1286,15 @@ mod tests {
             )
             .is_err()
         );
+
+        // ... and anywhere else in the ARN.
+        for uri in [
+            "s3://arn:aws:s3express:us-ea?st-1:111111111111:accesspoint/name--use1-az4--xa-s3/dir/",
+            "s3://arn:aws:s3express:us-east-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+            "s3://arn:aws:s3express:us-ea?st-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+        ] {
+            assert!(S3Target::parse(uri).is_err(), "uri: {uri}");
+        }
     }
 
     #[test]

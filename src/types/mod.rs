@@ -400,6 +400,10 @@ pub struct S3Target {
 impl S3Target {
     /// Parse an S3 URI in the format `s3://bucket[/prefix]`.
     ///
+    /// An access point for directory buckets (S3 Express One Zone) can also be given as an ARN,
+    /// `s3://arn:aws:s3express:<region>:<account>:accesspoint/<name>--xa-s3[/prefix]`. Only the
+    /// access point name is used (it becomes `bucket`); the region and account ID are ignored.
+    ///
     /// The endpoint and region fields are not set by this method;
     /// they should be configured separately from CLI arguments or
     /// environment variables.
@@ -432,20 +436,17 @@ impl S3Target {
             ))));
         }
 
-        let (bucket, prefix) = match without_scheme.find('/') {
-            Some(idx) => {
-                let bucket = &without_scheme[..idx];
-                let prefix = &without_scheme[idx + 1..];
-                (
-                    bucket.to_string(),
-                    if prefix.is_empty() {
-                        None
-                    } else {
-                        Some(prefix.to_string())
-                    },
-                )
-            }
-            None => (without_scheme.to_string(), None),
+        let Some((bucket, prefix)) = split_bucket_and_prefix(without_scheme) else {
+            return Err(anyhow::anyhow!(error::S3rmError::InvalidUri(format!(
+                "An s3express ARN must be an access point for directory buckets \
+                 (arn:aws:s3express:<region>:<account>:accesspoint/<name>--xa-s3): {s3_uri}"
+            ))));
+        };
+        let bucket = bucket.to_string();
+        let prefix = if prefix.is_empty() {
+            None
+        } else {
+            Some(prefix.to_string())
         };
 
         if bucket.is_empty() {
@@ -468,6 +469,50 @@ impl S3Target {
             region: None,
         })
     }
+}
+
+const EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX: &str = "--xa-s3";
+
+/// Split the part of an S3 URI after `s3://` into the bucket and the prefix (empty if none).
+///
+/// An ARN of an access point for directory buckets (S3 Express One Zone), e.g.
+/// `arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/prefix`, yields
+/// the access point name as the bucket: the AWS SDK does not accept this ARN as a bucket name.
+/// Its region and account ID are not used.
+///
+/// Returns `None` for any other `s3express` ARN.
+pub(crate) fn split_bucket_and_prefix(without_scheme: &str) -> Option<(&str, &str)> {
+    let (bucket, prefix) = without_scheme
+        .split_once('/')
+        .unwrap_or((without_scheme, ""));
+
+    let arn: Vec<&str> = bucket.split(':').collect();
+    if arn.len() < 3 || arn[0] != "arn" || arn[2] != "s3express" {
+        return Some((bucket, prefix));
+    }
+
+    let partition = arn[1];
+    let valid_partition = partition.starts_with("aws")
+        && partition[3..]
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '-');
+    if arn.len() != 6
+        || !valid_partition
+        || arn[3].is_empty()
+        || arn[4].is_empty()
+        || arn[5] != "accesspoint"
+    {
+        return None;
+    }
+
+    let (name, prefix) = prefix.split_once('/').unwrap_or((prefix, ""));
+    if name.len() <= EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX.len()
+        || !name.ends_with(EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX)
+    {
+        return None;
+    }
+
+    Some((name, prefix))
 }
 
 impl Display for S3Target {
@@ -1104,6 +1149,122 @@ mod tests {
         assert!(target.prefix.is_none());
         assert!(target.endpoint.is_none());
         assert!(target.region.is_none());
+    }
+
+    #[test]
+    fn split_bucket_and_prefix_express_onezone_access_point_arn() {
+        const ARN: &str =
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3";
+
+        for (suffix, expected_prefix) in [
+            ("", ""),
+            ("/", ""),
+            ("//", "/"),
+            ("/my_key", "my_key"),
+            ("/dir1/dir2/", "dir1/dir2/"),
+            ("/dir1/--xa-s3/key?x#y", "dir1/--xa-s3/key?x#y"),
+            // Any UTF-8 string is a valid S3 key, including a line feed.
+            ("/dir1\nfile", "dir1\nfile"),
+            ("/\n", "\n"),
+        ] {
+            let path = format!("{ARN}{suffix}");
+            assert_eq!(
+                split_bucket_and_prefix(&path),
+                Some(("name--use1-az4--xa-s3", expected_prefix)),
+                "path: {path:?}"
+            );
+        }
+
+        assert_eq!(
+            split_bucket_and_prefix(
+                "arn:aws-cn:s3express:cn-north-1:111111111111:accesspoint/name--cnn1-az1--xa-s3/key"
+            ),
+            Some(("name--cnn1-az1--xa-s3", "key"))
+        );
+    }
+
+    #[test]
+    fn split_bucket_and_prefix_rejects_other_s3express_arns() {
+        for path in [
+            // The name does not end with "--xa-s3".
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/name",
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--x-s3",
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/--xa-s3",
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/name--xa-s3s/key",
+            // Not an access point.
+            "arn:aws:s3express:us-east-1:111111111111:bucket/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint",
+            "arn:aws:s3express:us-east-1:111111111111:accesspoint/",
+            // Malformed.
+            "arn:aws:s3express",
+            "arn:aws:s3express::111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1::accesspoint/name--use1-az4--xa-s3",
+            "arn:aws:s3express:us-east-1:111111111111:x:accesspoint/name--use1-az4--xa-s3",
+            "arn:AWS:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+            "arn:gcp:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+        ] {
+            assert_eq!(split_bucket_and_prefix(path), None, "path: {path}");
+        }
+    }
+
+    #[test]
+    fn split_bucket_and_prefix_leaves_other_targets_alone() {
+        for (path, expected) in [
+            ("my-bucket", ("my-bucket", "")),
+            ("my-bucket/", ("my-bucket", "")),
+            ("my-bucket/a/b", ("my-bucket", "a/b")),
+            (
+                "name--use1-az4--xa-s3/key",
+                ("name--use1-az4--xa-s3", "key"),
+            ),
+            ("/prefix", ("", "prefix")),
+            ("", ("", "")),
+            // Not an s3express ARN: unchanged behavior.
+            (
+                "arn:aws:s3:us-east-1:111111111111:accesspoint/name/key",
+                ("arn:aws:s3:us-east-1:111111111111:accesspoint", "name/key"),
+            ),
+            // "s3express" only in the prefix.
+            (
+                "my-bucket/arn:aws:s3express:x",
+                ("my-bucket", "arn:aws:s3express:x"),
+            ),
+        ] {
+            assert_eq!(
+                split_bucket_and_prefix(path),
+                Some(expected),
+                "path: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_target_parse_express_onezone_access_point_arn() {
+        let target = S3Target::parse(
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/logs/",
+        )
+        .unwrap();
+        assert_eq!(target.bucket, "name--use1-az4--xa-s3");
+        assert_eq!(target.prefix.as_deref(), Some("logs/"));
+
+        let target = S3Target::parse(
+            "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+        )
+        .unwrap();
+        assert_eq!(target.bucket, "name--use1-az4--xa-s3");
+        assert!(target.prefix.is_none());
+
+        let err = S3Target::parse("s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name")
+            .unwrap_err();
+        assert!(err.to_string().contains("s3express ARN"), "error: {err}");
+
+        // '?' and '#' are still rejected in the access point name.
+        assert!(
+            S3Target::parse(
+                "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/na?me--xa-s3/key"
+            )
+            .is_err()
+        );
     }
 
     #[test]

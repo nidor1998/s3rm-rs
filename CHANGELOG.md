@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- An access point for directory buckets (Amazon S3 Express One Zone) can now be specified by its ARN
+  (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3/prefix`).
+  The AWS SDK does not accept this ARN as a bucket name, so s3rm uses only the access point name of the ARN; the
+  region is taken from the usual configuration (e.g. `--target-region`). An `s3express` ARN that is not an access
+  point whose name ends with `--xa-s3` is rejected as an invalid target. `S3Target::parse` in the library accepts
+  the same ARN
+
 ### Fixed
 
 - Access points for directory buckets (names ending in `--xa-s3`) are now treated as Express One Zone, like the

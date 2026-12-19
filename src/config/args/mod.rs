@@ -5,7 +5,9 @@ use crate::config::{
     TracingConfig,
 };
 use crate::types::datetime::parse_rfc3339_utc;
-use crate::types::{AccessKeys, ClientConfigLocation, S3Credentials, StoragePath};
+use crate::types::{
+    AccessKeys, ClientConfigLocation, S3Credentials, StoragePath, split_bucket_and_prefix,
+};
 use aws_sdk_s3::types::RequestPayer;
 use aws_smithy_types::checksum_config::RequestChecksumCalculation;
 use clap::Parser;
@@ -81,10 +83,12 @@ const ERROR_MESSAGE_INVALID_TARGET: &str = "target must be an S3 path (e.g. s3:/
 // ---------------------------------------------------------------------------
 
 fn check_s3_target(s: &str) -> Result<String, String> {
-    if s.starts_with("s3://") && s.len() > 5 && !has_query_or_fragment_in_bucket(&s[5..]) {
-        Ok(s.to_string())
-    } else {
-        Err(ERROR_MESSAGE_INVALID_TARGET.to_string())
+    // `None`: an s3express ARN that is not an access point for directory buckets.
+    match s.strip_prefix("s3://").and_then(split_bucket_and_prefix) {
+        Some((bucket, _)) if s.len() > 5 && !has_query_or_fragment_in_bucket(bucket) => {
+            Ok(s.to_string())
+        }
+        _ => Err(ERROR_MESSAGE_INVALID_TARGET.to_string()),
     }
 }
 
@@ -718,20 +722,17 @@ impl CLIArgs {
         // Remove "s3://" prefix
         let without_scheme = &uri[5..];
 
-        let (bucket, prefix) = match without_scheme.find('/') {
-            Some(idx) => {
-                let bucket = &without_scheme[..idx];
-                let prefix = &without_scheme[idx + 1..];
-                (bucket.to_string(), prefix.to_string())
-            }
-            None => (without_scheme.to_string(), String::new()),
-        };
+        let (bucket, prefix) = split_bucket_and_prefix(without_scheme)
+            .ok_or_else(|| ERROR_MESSAGE_INVALID_TARGET.to_string())?;
 
-        if bucket.is_empty() || has_query_or_fragment_in_bucket(&bucket) {
+        if bucket.is_empty() || has_query_or_fragment_in_bucket(bucket) {
             return Err(ERROR_MESSAGE_INVALID_TARGET.to_string());
         }
 
-        Ok(StoragePath::S3 { bucket, prefix })
+        Ok(StoragePath::S3 {
+            bucket: bucket.to_string(),
+            prefix: prefix.to_string(),
+        })
     }
 }
 

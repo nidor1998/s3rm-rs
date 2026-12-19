@@ -2025,3 +2025,64 @@ fn generic_option_names_are_not_read_from_env() {
         );
     }
 }
+
+#[test]
+fn check_s3_target_express_onezone_access_point_arn() {
+    for target in [
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3",
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/",
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/a?b#c",
+        "s3://arn:aws-cn:s3express:cn-north-1:111111111111:accesspoint/name--cnn1-az1--xa-s3/key",
+    ] {
+        assert_eq!(check_s3_target(target).unwrap(), target, "target: {target}");
+    }
+
+    for target in [
+        // Not an access point for directory buckets (the name does not end with "--xa-s3").
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name",
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--x-s3",
+        "s3://arn:aws:s3express:us-east-1:111111111111:bucket/name--use1-az4--xa-s3",
+        "s3://arn:aws:s3express",
+        // '?' and '#' are not valid in an access point name.
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/na?me--xa-s3/key",
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/na#me--xa-s3",
+        // ... nor in the region or the account ID.
+        "s3://arn:aws:s3express:us-ea?st-1:111111111111:accesspoint/name--use1-az4--xa-s3/dir/",
+        "s3://arn:aws:s3express:us-east-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+        "s3://arn:aws:s3express:us-ea?st-1:not#an-account:accesspoint/name--use1-az4--xa-s3/dir/",
+        // The account ID is not 12 digits.
+        "s3://arn:aws:s3express:us-east-1:1234:accesspoint/name--use1-az4--xa-s3",
+    ] {
+        assert_eq!(
+            check_s3_target(target).unwrap_err(),
+            ERROR_MESSAGE_INVALID_TARGET,
+            "target: {target}"
+        );
+    }
+}
+
+#[test]
+fn config_from_express_onezone_access_point_arn_target() {
+    init_dummy_tracing_subscriber();
+
+    let cli = parse_from_args(vec![
+        "s3rm",
+        "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/dir/key",
+    ])
+    .unwrap();
+    let config = Config::try_from(cli).unwrap();
+
+    // The access point name is used as the bucket, and it is handled as Express One Zone.
+    let StoragePath::S3 { bucket, prefix } = config.target;
+    assert_eq!(bucket, "name--use1-az4--xa-s3");
+    assert_eq!(prefix, "dir/key");
+    assert_eq!(config.batch_size, 1);
+
+    // parse_target also rejects an invalid s3express ARN when the value parser is bypassed.
+    let mut cli = parse_from_args(vec!["s3rm", "s3://my-bucket/prefix"]).unwrap();
+    cli.target = "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name".to_string();
+    assert_eq!(
+        Config::try_from(cli).unwrap_err(),
+        ERROR_MESSAGE_INVALID_TARGET
+    );
+}

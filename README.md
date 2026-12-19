@@ -180,6 +180,17 @@ s3rm automatically detects Express One Zone directory buckets (by the `--x-s3` b
 - You can re-enable parallel listing with `--allow-parallel-listings-in-express-one-zone` if your use case allows it.
 - The `s3express:CreateSession` permission is included in the [required permissions](#s3-permissions).
 
+```bash
+s3rm s3://bucket-base-name--apne1-az4--x-s3/prefix/
+s3rm s3://access-point-name--apne1-az4--xa-s3/prefix/
+```
+
+An [access point for directory buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-directory-buckets.html) can also be specified by its ARN. s3rm uses only the access point name of the ARN, so specify the region as usual (e.g. `--target-region`).
+
+```bash
+s3rm s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/access-point-name--apne1-az4--xa-s3/prefix/
+```
+
 ### User-defined metadata filtering
 
 You can filter objects based on user-defined metadata.

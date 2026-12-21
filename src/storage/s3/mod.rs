@@ -67,7 +67,9 @@ impl StorageFactory for S3StorageFactory {
         let StoragePath::S3 { bucket, prefix } = path;
 
         let client = if let Some(ref client_config) = client_config {
-            Some(Arc::new(client_config.create_client().await))
+            Some(Arc::new(
+                client_config.create_client_for_bucket(&bucket).await,
+            ))
         } else {
             None
         };

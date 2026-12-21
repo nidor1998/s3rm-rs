@@ -4,18 +4,32 @@ use aws_config::{BehaviorVersion, ConfigLoader};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Builder;
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::config::ClientConfig;
 use aws_smithy_runtime_api::client::stalled_stream_protection::StalledStreamProtectionConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 use aws_types::SdkConfig;
+use aws_types::os_shim_internal::{Env, Fs};
 use aws_types::region::Region;
 
 impl ClientConfig {
     pub async fn create_client(&self) -> Client {
+        self.build_client(None).await
+    }
+
+    /// Creates the S3 client used for `bucket`.
+    ///
+    /// Unlike `create_client()`, `s3.addressing_style = path` in the profile is not applied to
+    /// a bucket given as an ARN, which the SDK rejects with path-style addressing.
+    pub(crate) async fn create_client_for_bucket(&self, bucket: &str) -> Client {
+        self.build_client(Some(bucket)).await
+    }
+
+    async fn build_client(&self, bucket: Option<&str>) -> Client {
         let mut config_builder = Builder::from(&self.load_sdk_config().await)
-            .force_path_style(self.force_path_style)
+            .force_path_style(self.resolve_force_path_style(bucket).await)
             .request_checksum_calculation(self.request_checksum_calculation)
             .accelerate(self.accelerate);
 
@@ -26,7 +40,53 @@ impl ClientConfig {
         Client::from_conf(config_builder.build())
     }
 
+    /// Returns true if path-style addressing is requested by `force_path_style` of this config
+    /// or by `s3.addressing_style = path` in the profile.
+    ///
+    /// The SDK does not read `addressing_style` by itself, so the profile the SDK config is
+    /// loaded from (the specified one, otherwise `AWS_PROFILE` or `default`) is read here.
+    ///
+    /// The profile setting is a preference shared by every command that uses the profile, so
+    /// it is ignored where the SDK rejects path-style addressing: with Transfer Acceleration
+    /// and with a bucket given as an ARN. `force_path_style` is explicit and is kept as is.
+    async fn resolve_force_path_style(&self, bucket: Option<&str>) -> bool {
+        if self.force_path_style {
+            return true;
+        }
+
+        if self.accelerate || bucket.is_some_and(is_arn_bucket) {
+            return false;
+        }
+
+        let profile_name = match &self.credential {
+            crate::types::S3Credentials::Profile(profile_name) => {
+                Some(Cow::Owned(profile_name.clone()))
+            }
+            _ => None,
+        };
+        // Read the same files as the SDK config, so that the addressing style does not come
+        // from a different file than the endpoint URL and the region.
+        let profile_files = self.sdk_config_profile_files().unwrap_or_default();
+
+        // An unreadable or invalid config file is reported by the SDK when it matters.
+        let Ok(profile_set) =
+            aws_config::profile::load(&Fs::real(), &Env::real(), &profile_files, profile_name)
+                .await
+        else {
+            return false;
+        };
+
+        profile_set
+            .get("s3")
+            .and_then(parse_s3_addressing_style)
+            .is_some_and(|addressing_style| addressing_style.eq_ignore_ascii_case("path"))
+    }
+
     async fn load_sdk_config(&self) -> SdkConfig {
+        self.build_sdk_config_loader().load().await
+    }
+
+    fn build_sdk_config_loader(&self) -> ConfigLoader {
         let config_loader = if self.disable_stalled_stream_protection {
             aws_config::defaults(BehaviorVersion::latest())
                 .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
@@ -39,11 +99,22 @@ impl ClientConfig {
             .region(self.build_region_provider())
             .retry_config(self.build_retry_config());
 
+        // Select the profile for the whole SDK config, not only for the credentials and the
+        // region. Otherwise the remaining profile settings, such as `endpoint_url` in the
+        // `[services ...]` section the profile refers to, are read from the default profile.
+        if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
+            config_loader = config_loader.profile_name(profile_name);
+        }
+
+        if let Some(profile_files) = self.sdk_config_profile_files() {
+            config_loader = config_loader.profile_files(profile_files);
+        }
+
         if let Some(endpoint_url) = &self.endpoint_url {
             config_loader = config_loader.endpoint_url(endpoint_url);
         };
 
-        config_loader.load().await
+        config_loader
     }
 
     fn load_config_credential(&self, mut config_loader: ConfigLoader) -> ConfigLoader {
@@ -61,22 +132,8 @@ impl ClientConfig {
             crate::types::S3Credentials::Profile(profile_name) => {
                 let mut builder = aws_config::profile::ProfileFileCredentialsProvider::builder();
 
-                let aws_config_file = self.client_config_location.aws_config_file.as_ref();
-                let aws_credentials_file = self
-                    .client_config_location
-                    .aws_shared_credentials_file
-                    .as_ref();
-
-                if aws_config_file.is_some() || aws_credentials_file.is_some() {
-                    let mut files_builder = EnvConfigFiles::builder();
-                    if let Some(path) = aws_config_file {
-                        files_builder = files_builder.with_file(EnvConfigFileKind::Config, path);
-                    }
-                    if let Some(path) = aws_credentials_file {
-                        files_builder =
-                            files_builder.with_file(EnvConfigFileKind::Credentials, path);
-                    }
-                    builder = builder.profile_files(files_builder.build());
+                if let Some(profile_files) = self.build_profile_files() {
+                    builder = builder.profile_files(profile_files);
                 }
 
                 config_loader =
@@ -91,21 +148,8 @@ impl ClientConfig {
         let mut builder = aws_config::profile::ProfileFileRegionProvider::builder();
 
         if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
-            let aws_config_file = self.client_config_location.aws_config_file.as_ref();
-            let aws_credentials_file = self
-                .client_config_location
-                .aws_shared_credentials_file
-                .as_ref();
-
-            if aws_config_file.is_some() || aws_credentials_file.is_some() {
-                let mut files_builder = EnvConfigFiles::builder();
-                if let Some(path) = aws_config_file {
-                    files_builder = files_builder.with_file(EnvConfigFileKind::Config, path);
-                }
-                if let Some(path) = aws_credentials_file {
-                    files_builder = files_builder.with_file(EnvConfigFileKind::Credentials, path);
-                }
-                builder = builder.profile_files(files_builder.build());
+            if let Some(profile_files) = self.build_profile_files() {
+                builder = builder.profile_files(profile_files);
             }
             builder = builder.profile_name(profile_name)
         }
@@ -122,6 +166,50 @@ impl ClientConfig {
         };
 
         Box::new(provider_region)
+    }
+
+    // Returns the profile files the SDK config is loaded from, or None for the SDK defaults.
+    //
+    // The custom file locations apply only with a profile credential. With the other
+    // credentials the SDK reads its default locations, as it did before the profile was
+    // applied to the whole SDK config.
+    fn sdk_config_profile_files(&self) -> Option<EnvConfigFiles> {
+        match &self.credential {
+            crate::types::S3Credentials::Profile(_) => self.build_profile_files(),
+            _ => None,
+        }
+    }
+
+    // Build a single EnvConfigFiles covering BOTH the config and credentials files, so
+    // profile resolution sees the same set of files for the region, the credentials and the
+    // SDK config. Custom paths are wired in for whichever flag the user supplied; the default
+    // location is included for the other kind so that e.g. `--aws-config-file` does not
+    // silently drop `~/.aws/credentials`.
+    // Returns None when neither path is provided so the SDK uses its defaults.
+    fn build_profile_files(&self) -> Option<EnvConfigFiles> {
+        let aws_config_file = self.client_config_location.aws_config_file.as_ref();
+        let aws_shared_credentials_file = self
+            .client_config_location
+            .aws_shared_credentials_file
+            .as_ref();
+
+        if aws_config_file.is_none() && aws_shared_credentials_file.is_none() {
+            return None;
+        }
+
+        let mut builder = EnvConfigFiles::builder();
+
+        match aws_config_file {
+            Some(path) => builder = builder.with_file(EnvConfigFileKind::Config, path),
+            None => builder = builder.include_default_config_file(true),
+        }
+
+        match aws_shared_credentials_file {
+            Some(path) => builder = builder.with_file(EnvConfigFileKind::Credentials, path),
+            None => builder = builder.include_default_credentials_file(true),
+        }
+
+        Some(builder.build())
     }
 
     fn build_retry_config(&self) -> RetryConfig {
@@ -186,6 +274,20 @@ impl ClientConfig {
 
         Some(builder.build())
     }
+}
+
+// Extracts `addressing_style` from the nested `s3` settings of a profile, which the SDK keeps
+// as raw `key = value` lines.
+fn parse_s3_addressing_style(s3_settings: &str) -> Option<&str> {
+    s3_settings.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "addressing_style").then(|| value.trim())
+    })
+}
+
+// Returns true if the bucket is given as an ARN, e.g. an access point.
+fn is_arn_bucket(bucket: &str) -> bool {
+    bucket.starts_with("arn:")
 }
 
 #[cfg(test)]
@@ -828,6 +930,259 @@ mod tests {
             sdk_config.region().unwrap().to_string(),
             "cli-override-region"
         );
+    }
+
+    /// Helper: a profile-based ClientConfig for the test config files, without `--target-endpoint-url`.
+    fn test_profile_client_config(profile_name: &str) -> ClientConfig {
+        let mut config = profile_client_config(
+            Some("./test_data/test_config/config"),
+            Some("./test_data/test_config/credentials"),
+            profile_name,
+            None,
+        );
+        config.endpoint_url = None;
+        config
+    }
+
+    #[tokio::test]
+    async fn create_client_from_profile_with_services_endpoint_url() {
+        // `--target-profile` must select the profile for the whole SDK config, not only for
+        // the credentials and the region. Otherwise `endpoint_url` in the `[services ...]`
+        // section the profile refers to is ignored.
+        init_dummy_tracing_subscriber();
+
+        let config = test_profile_client_config("with_services");
+
+        // `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` of the host take precedence over the
+        // profile, so they are kept out of this load.
+        let sdk_config = config
+            .build_sdk_config_loader()
+            .empty_test_environment()
+            .load()
+            .await;
+
+        let service_config_key = aws_types::service_config::ServiceConfigKey::builder()
+            .service_id("S3")
+            .env("AWS_ENDPOINT_URL")
+            .profile("endpoint_url")
+            .build()
+            .unwrap();
+        let endpoint_url = sdk_config
+            .service_config()
+            .and_then(|service_config| service_config.load_config(service_config_key));
+
+        assert_eq!(
+            endpoint_url,
+            Some("https://services.endpoint.local".to_string())
+        );
+        assert_eq!(sdk_config.region().unwrap().to_string(), "eu-west-1");
+    }
+
+    #[tokio::test]
+    async fn force_path_style_from_profile_addressing_style() {
+        // `s3.addressing_style = path` in the profile is honored, as the AWS CLI does.
+        init_dummy_tracing_subscriber();
+
+        let config = test_profile_client_config("with_path_style");
+
+        assert!(config.resolve_force_path_style(None).await);
+    }
+
+    #[tokio::test]
+    async fn force_path_style_not_set_by_other_addressing_styles() {
+        init_dummy_tracing_subscriber();
+
+        // `virtual` (and `auto`) keep the SDK default.
+        let config = test_profile_client_config("with_virtual_style");
+        assert!(!config.resolve_force_path_style(None).await);
+
+        // No `s3` settings in the profile.
+        let config = test_profile_client_config("aws");
+        assert!(!config.resolve_force_path_style(None).await);
+
+        // The profile does not exist.
+        let config = test_profile_client_config("no_such_profile");
+        assert!(!config.resolve_force_path_style(None).await);
+    }
+
+    #[tokio::test]
+    async fn force_path_style_option_takes_precedence_over_profile() {
+        init_dummy_tracing_subscriber();
+
+        let mut config = test_profile_client_config("with_virtual_style");
+        config.force_path_style = true;
+
+        assert!(config.resolve_force_path_style(None).await);
+    }
+
+    #[tokio::test]
+    async fn force_path_style_from_profile_ignored_with_accelerate() {
+        // The SDK rejects path-style addressing with Transfer Acceleration.
+        init_dummy_tracing_subscriber();
+
+        let mut config = test_profile_client_config("with_path_style");
+        config.accelerate = true;
+
+        assert!(!config.resolve_force_path_style(None).await);
+        assert!(!config.resolve_force_path_style(Some("my-bucket")).await);
+    }
+
+    #[tokio::test]
+    async fn force_path_style_from_profile_ignored_with_arn_bucket() {
+        // The SDK rejects path-style addressing with a bucket given as an ARN.
+        init_dummy_tracing_subscriber();
+
+        let config = test_profile_client_config("with_path_style");
+
+        assert!(
+            !config
+                .resolve_force_path_style(Some(
+                    "arn:aws:s3:us-east-1:111111111111:accesspoint/my-access-point"
+                ))
+                .await
+        );
+        assert!(config.resolve_force_path_style(Some("my-bucket")).await);
+    }
+
+    #[tokio::test]
+    async fn force_path_style_option_kept_with_accelerate_and_arn_bucket() {
+        // The explicit option is not overridden.
+        init_dummy_tracing_subscriber();
+
+        let mut config = test_profile_client_config("with_path_style");
+        config.force_path_style = true;
+        config.accelerate = true;
+
+        assert!(
+            config
+                .resolve_force_path_style(Some(
+                    "arn:aws:s3:us-east-1:111111111111:accesspoint/my-access-point"
+                ))
+                .await
+        );
+    }
+
+    #[test]
+    fn sdk_config_profile_files_only_with_profile_credential() {
+        // The custom file locations are used by the SDK config only with a profile credential,
+        // so the addressing style must not be read from them with the other credentials.
+        init_dummy_tracing_subscriber();
+
+        let mut config = test_profile_client_config("aws");
+        assert!(config.sdk_config_profile_files().is_some());
+
+        config.credential = crate::types::S3Credentials::FromEnvironment;
+        assert!(config.sdk_config_profile_files().is_none());
+
+        config.credential = crate::types::S3Credentials::Credentials {
+            access_keys: AccessKeys {
+                access_key: "access_key".to_string(),
+                secret_access_key: "secret_access_key".to_string(),
+                session_token: None,
+            },
+        };
+        assert!(config.sdk_config_profile_files().is_none());
+    }
+
+    #[tokio::test]
+    async fn build_profile_files_with_one_file_only() {
+        // The default location of the other kind is included, so that e.g.
+        // `--aws-config-file` alone does not drop `~/.aws/credentials`. The default location
+        // of the specified kind is not read.
+        init_dummy_tracing_subscriber();
+
+        // An in-memory file system and environment, so that the files of the host do not
+        // take part.
+        //
+        // The SDK expands `~/.aws/config` by pushing each component onto the home directory,
+        // so the separators are the platform's own (`/home\.aws\config` on Windows). The
+        // in-memory file system looks paths up exactly, so the default paths are built the
+        // same way.
+        let home = "/home";
+        let default_config_file = std::path::Path::new(home).join(".aws").join("config");
+        let default_credentials_file = std::path::Path::new(home).join(".aws").join("credentials");
+        let fs = Fs::from_slice(&[
+            (
+                "/custom/config",
+                "[profile p]\nregion = custom-config-region\n",
+            ),
+            (
+                "/custom/credentials",
+                "[p]\naws_access_key_id = custom_credentials_key\n",
+            ),
+            (
+                default_config_file.to_str().unwrap(),
+                "[profile p]\nregion = default-config-region\noutput = json\n",
+            ),
+            (
+                default_credentials_file.to_str().unwrap(),
+                "[p]\naws_access_key_id = default_credentials_key\naws_session_token = default_credentials_token\n",
+            ),
+        ]);
+        let env = Env::from_slice(&[("HOME", home)]);
+        let load_profile = |config: ClientConfig| {
+            let fs = fs.clone();
+            let env = env.clone();
+            async move {
+                let profile_files = config.build_profile_files().unwrap();
+                aws_config::profile::load(&fs, &env, &profile_files, Some(Cow::Borrowed("p")))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // `--aws-config-file` only: the default credentials file is read, the default config
+        // file is not.
+        let profile_set = load_profile(profile_client_config(
+            Some("/custom/config"),
+            None,
+            "p",
+            None,
+        ))
+        .await;
+        assert_eq!(profile_set.get("region"), Some("custom-config-region"));
+        assert_eq!(
+            profile_set.get("aws_access_key_id"),
+            Some("default_credentials_key")
+        );
+        assert_eq!(profile_set.get("output"), None);
+
+        // `--aws-shared-credentials-file` only: the default config file is read, the default
+        // credentials file is not.
+        let profile_set = load_profile(profile_client_config(
+            None,
+            Some("/custom/credentials"),
+            "p",
+            None,
+        ))
+        .await;
+        assert_eq!(
+            profile_set.get("aws_access_key_id"),
+            Some("custom_credentials_key")
+        );
+        assert_eq!(profile_set.get("aws_session_token"), None);
+        assert_eq!(profile_set.get("region"), Some("default-config-region"));
+
+        // Neither: the SDK defaults are used.
+        let config = profile_client_config(None, None, "p", None);
+        assert!(config.build_profile_files().is_none());
+    }
+
+    #[test]
+    fn parse_addressing_style_from_s3_settings() {
+        assert_eq!(
+            parse_s3_addressing_style("\naddressing_style = path"),
+            Some("path")
+        );
+        assert_eq!(
+            parse_s3_addressing_style("\nmax_concurrent_requests = 20\naddressing_style=virtual"),
+            Some("virtual")
+        );
+        assert_eq!(
+            parse_s3_addressing_style("\nmax_concurrent_requests = 20"),
+            None
+        );
+        assert_eq!(parse_s3_addressing_style(""), None);
     }
 
     #[tokio::test]

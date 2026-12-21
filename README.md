@@ -575,7 +575,7 @@ s3rm --max-delete 1000 --force s3://my-bucket/data/
 
 You can specify a custom endpoint URL via `--target-endpoint-url`. This can be used for AWS-side endpoints as well as for S3-compatible storage.
 
-> **Note on S3-compatible storage:** s3rm targets **Amazon S3** (including S3 Express One Zone) as its primary platform. S3-compatible (non-AWS) storage is supported on a **best-effort basis**: the `--target-endpoint-url` and `--target-force-path-style` flags are generally usable against such services, but they are not part of the official test matrix, so behavior can differ between services and change between releases. Features that depend on Amazon-S3-specific semantics may be unavailable or behave differently — notably conditional deletion (`--if-match`, see [Optimistic locking detail](#optimistic-locking-detail)), batch deletion via `DeleteObjects` (see [`--batch-size`](#--batch-size)), and object-version and delete-marker handling. Bug reports and questions about S3-compatible storage are welcome and will be looked at on a best-effort basis, but they are lower priority than Amazon S3 issues, fixes are not guaranteed, and problems that originate in the storage service itself belong with that service's operator.
+> **Note on S3-compatible storage:** s3rm targets **Amazon S3** (including S3 Express One Zone) as its primary platform. S3-compatible (non-AWS) storage is supported on a **best-effort basis**: the `--target-endpoint-url` and `--target-force-path-style` flags are generally usable against such services (`endpoint_url` of the AWS CLI profile, or under `s3` in the `[services ...]` section the profile refers to, and `addressing_style = path` in the nested `s3` settings of the profile are honored as well), but they are not part of the official test matrix, so behavior can differ between services and change between releases. Features that depend on Amazon-S3-specific semantics may be unavailable or behave differently — notably conditional deletion (`--if-match`, see [Optimistic locking detail](#optimistic-locking-detail)), batch deletion via `DeleteObjects` (see [`--batch-size`](#--batch-size)), and object-version and delete-marker handling. Bug reports and questions about S3-compatible storage are welcome and will be looked at on a best-effort basis, but they are lower priority than Amazon S3 issues, fixes are not guaranteed, and problems that originate in the storage service itself belong with that service's operator.
 
 Warning: You may need to specify `--target-force-path-style`.
 
@@ -585,6 +585,14 @@ s3rm \
   --target-force-path-style \
   --force \
   s3://my-bucket/data/
+```
+
+Instead of `--target-force-path-style`, path-style addressing can be set in the AWS CLI profile, as a nested `s3` setting (a top-level `s3.addressing_style = path` line is not read):
+
+```ini
+[profile minio]
+s3 =
+  addressing_style = path
 ```
 
 ### Specify credentials

@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   region is taken from the usual configuration (e.g. `--target-region`). An `s3express` ARN that is not an access
   point whose name ends with `--xa-s3` is rejected as an invalid target. `S3Target::parse` in the library accepts
   the same ARN
+- Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
+  does, so `--target-force-path-style` is no longer needed with such a profile. The setting is read from the profile
+  specified by `--target-profile`, otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`)
 
 ### Fixed
 
@@ -22,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory bucket itself (`--x-s3`). Previously such a target was handled as a general purpose bucket: parallel listing
   stayed enabled, the batch size was not set to 1, and `--delete-all-versions` called `GetBucketVersioning`, which
   directory buckets do not support
+- Fixed `--target-profile` being used only for the credentials and the region. The other settings of the profile, such
+  as `endpoint_url` in the `[services ...]` section the profile refers to, were read from the default profile, so a
+  profile for an S3-compatible storage did not work without `--target-endpoint-url`. The other SDK settings of the
+  specified profile (e.g. `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well
 
 ### Changed
 

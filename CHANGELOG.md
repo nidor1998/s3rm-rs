@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DRY_RUN`, `FORCE`, `BATCH_SIZE`, and `IF_MATCH` environment variables. These generic variable names could be set by a
   shell, a CI system, or another tool for an unrelated purpose and unintentionally change what s3rm does (for example,
   `FORCE=true` skipped the confirmation prompt). These options are now set only on the command line
+- With `--target-profile` and only one of `--aws-config-file` and `--aws-shared-credentials-file`, the default location
+  of the other file (e.g. `~/.aws/credentials`) is now read as well, as s3sync does. Previously only the specified file
+  was used
 
 ## [1.8.0] - 2026-12-06
 

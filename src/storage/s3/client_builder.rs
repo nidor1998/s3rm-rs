@@ -180,13 +180,11 @@ impl ClientConfig {
         }
     }
 
-    // Build a single EnvConfigFiles from the custom config and credentials file locations,
-    // so profile resolution sees the same set of files for the region, the credentials and
-    // the SDK config.
-    //
-    // Only the specified files are used: the default location of the other kind is NOT
-    // included. Otherwise e.g. `--aws-config-file` alone would silently merge the profile
-    // with `~/.aws/credentials`, and could run with credentials the user did not point at.
+    // Build a single EnvConfigFiles covering BOTH the config and credentials files, so
+    // profile resolution sees the same set of files for the region, the credentials and the
+    // SDK config. Custom paths are wired in for whichever flag the user supplied; the default
+    // location is included for the other kind so that e.g. `--aws-config-file` does not
+    // silently drop `~/.aws/credentials`.
     // Returns None when neither path is provided so the SDK uses its defaults.
     fn build_profile_files(&self) -> Option<EnvConfigFiles> {
         let aws_config_file = self.client_config_location.aws_config_file.as_ref();
@@ -201,12 +199,14 @@ impl ClientConfig {
 
         let mut builder = EnvConfigFiles::builder();
 
-        if let Some(path) = aws_config_file {
-            builder = builder.with_file(EnvConfigFileKind::Config, path);
+        match aws_config_file {
+            Some(path) => builder = builder.with_file(EnvConfigFileKind::Config, path),
+            None => builder = builder.include_default_config_file(true),
         }
 
-        if let Some(path) = aws_shared_credentials_file {
-            builder = builder.with_file(EnvConfigFileKind::Credentials, path);
+        match aws_shared_credentials_file {
+            Some(path) => builder = builder.with_file(EnvConfigFileKind::Credentials, path),
+            None => builder = builder.include_default_credentials_file(true),
         }
 
         Some(builder.build())
@@ -1086,15 +1086,15 @@ mod tests {
 
     #[test]
     fn build_profile_files_with_one_file_only() {
-        // Only the specified file is used: the default location of the other kind must not
-        // be added, so that e.g. `~/.aws/credentials` is not merged into the profile.
+        // The default location of the other kind is included, so that e.g.
+        // `--aws-config-file` alone does not drop `~/.aws/credentials`.
         init_dummy_tracing_subscriber();
 
         let config =
             profile_client_config(Some("./test_data/test_config/config"), None, "aws", None);
         let profile_files = format!("{:?}", config.build_profile_files().unwrap());
         assert!(profile_files.contains("test_config/config"));
-        assert!(!profile_files.contains("Default"));
+        assert!(profile_files.contains("Default"));
 
         let config = profile_client_config(
             None,
@@ -1104,7 +1104,7 @@ mod tests {
         );
         let profile_files = format!("{:?}", config.build_profile_files().unwrap());
         assert!(profile_files.contains("test_config/credentials"));
-        assert!(!profile_files.contains("Default"));
+        assert!(profile_files.contains("Default"));
 
         let config = profile_client_config(None, None, "aws", None);
         assert!(config.build_profile_files().is_none());

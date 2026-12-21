@@ -1093,6 +1093,14 @@ mod tests {
 
         // An in-memory file system and environment, so that the files of the host do not
         // take part.
+        //
+        // The SDK expands `~/.aws/config` by pushing each component onto the home directory,
+        // so the separators are the platform's own (`/home\.aws\config` on Windows). The
+        // in-memory file system looks paths up exactly, so the default paths are built the
+        // same way.
+        let home = "/home";
+        let default_config_file = std::path::Path::new(home).join(".aws").join("config");
+        let default_credentials_file = std::path::Path::new(home).join(".aws").join("credentials");
         let fs = Fs::from_slice(&[
             (
                 "/custom/config",
@@ -1103,15 +1111,15 @@ mod tests {
                 "[p]\naws_access_key_id = custom_credentials_key\n",
             ),
             (
-                "/home/.aws/config",
+                default_config_file.to_str().unwrap(),
                 "[profile p]\nregion = default-config-region\noutput = json\n",
             ),
             (
-                "/home/.aws/credentials",
+                default_credentials_file.to_str().unwrap(),
                 "[p]\naws_access_key_id = default_credentials_key\naws_session_token = default_credentials_token\n",
             ),
         ]);
-        let env = Env::from_slice(&[("HOME", "/home")]);
+        let env = Env::from_slice(&[("HOME", home)]);
         let load_profile = |config: ClientConfig| {
             let fs = fs.clone();
             let env = env.clone();

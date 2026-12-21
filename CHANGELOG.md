@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same ARN
 - Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
   does, so `--target-force-path-style` is no longer needed with such a profile. The setting is read from the profile
-  specified by `--target-profile`, otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`)
+  specified by `--target-profile`, otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`). It is
+  ignored with `--target-accelerate` and for a bucket given as an ARN, where path-style addressing cannot be used
 
 ### Fixed
 

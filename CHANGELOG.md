@@ -15,8 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   region is taken from the usual configuration (e.g. `--target-region`). An `s3express` ARN that is not an access
   point whose name ends with `--xa-s3` is rejected as an invalid target. `S3Target::parse` in the library accepts
   the same ARN
-- Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
-  does, so `--target-force-path-style` is no longer needed with such a profile. The setting is read from the profile
+- Path-style addressing is now also enabled by `addressing_style = path` in the nested `s3` settings of the AWS config
+  file (`s3 =` followed by an indented `addressing_style = path`), as the AWS CLI does, so `--target-force-path-style` is no longer needed with such a profile. The setting is read from the profile
   specified by `--target-profile`, otherwise from the profile the AWS SDK uses (`AWS_PROFILE` or `default`). It is
   ignored with `--target-accelerate` and for a bucket given as an ARN, where path-style addressing cannot be used
 

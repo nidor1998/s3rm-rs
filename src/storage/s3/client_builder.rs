@@ -1084,29 +1084,79 @@ mod tests {
         assert!(config.sdk_config_profile_files().is_none());
     }
 
-    #[test]
-    fn build_profile_files_with_one_file_only() {
+    #[tokio::test]
+    async fn build_profile_files_with_one_file_only() {
         // The default location of the other kind is included, so that e.g.
-        // `--aws-config-file` alone does not drop `~/.aws/credentials`.
+        // `--aws-config-file` alone does not drop `~/.aws/credentials`. The default location
+        // of the specified kind is not read.
         init_dummy_tracing_subscriber();
 
-        let config =
-            profile_client_config(Some("./test_data/test_config/config"), None, "aws", None);
-        let profile_files = format!("{:?}", config.build_profile_files().unwrap());
-        assert!(profile_files.contains("test_config/config"));
-        assert!(profile_files.contains("Default"));
+        // An in-memory file system and environment, so that the files of the host do not
+        // take part.
+        let fs = Fs::from_slice(&[
+            (
+                "/custom/config",
+                "[profile p]\nregion = custom-config-region\n",
+            ),
+            (
+                "/custom/credentials",
+                "[p]\naws_access_key_id = custom_credentials_key\n",
+            ),
+            (
+                "/home/.aws/config",
+                "[profile p]\nregion = default-config-region\noutput = json\n",
+            ),
+            (
+                "/home/.aws/credentials",
+                "[p]\naws_access_key_id = default_credentials_key\naws_session_token = default_credentials_token\n",
+            ),
+        ]);
+        let env = Env::from_slice(&[("HOME", "/home")]);
+        let load_profile = |config: ClientConfig| {
+            let fs = fs.clone();
+            let env = env.clone();
+            async move {
+                let profile_files = config.build_profile_files().unwrap();
+                aws_config::profile::load(&fs, &env, &profile_files, Some(Cow::Borrowed("p")))
+                    .await
+                    .unwrap()
+            }
+        };
 
-        let config = profile_client_config(
+        // `--aws-config-file` only: the default credentials file is read, the default config
+        // file is not.
+        let profile_set = load_profile(profile_client_config(
+            Some("/custom/config"),
             None,
-            Some("./test_data/test_config/credentials"),
-            "aws",
+            "p",
             None,
+        ))
+        .await;
+        assert_eq!(profile_set.get("region"), Some("custom-config-region"));
+        assert_eq!(
+            profile_set.get("aws_access_key_id"),
+            Some("default_credentials_key")
         );
-        let profile_files = format!("{:?}", config.build_profile_files().unwrap());
-        assert!(profile_files.contains("test_config/credentials"));
-        assert!(profile_files.contains("Default"));
+        assert_eq!(profile_set.get("output"), None);
 
-        let config = profile_client_config(None, None, "aws", None);
+        // `--aws-shared-credentials-file` only: the default config file is read, the default
+        // credentials file is not.
+        let profile_set = load_profile(profile_client_config(
+            None,
+            Some("/custom/credentials"),
+            "p",
+            None,
+        ))
+        .await;
+        assert_eq!(
+            profile_set.get("aws_access_key_id"),
+            Some("custom_credentials_key")
+        );
+        assert_eq!(profile_set.get("aws_session_token"), None);
+        assert_eq!(profile_set.get("region"), Some("default-config-region"));
+
+        // Neither: the SDK defaults are used.
+        let config = profile_client_config(None, None, "p", None);
         assert!(config.build_profile_files().is_none());
     }
 

@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.9.0] - 2026-12-21
+
+This release contains a breaking change: `--dry-run`, `--force`, `--batch-size`, and `--if-match` are no longer read
+from environment variables.
+
+### Security
+
+- Updated `serde_json` to `v1.0.157` to address
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649). The flaw is in deserializing `RawValue`,
+  which s3rm does not use (the `raw_value` feature is not enabled), so s3rm was not affected
+- Updated the transitive `ecdsa` dependency to `v0.17.1` to address
+  [RUSTSEC-2026-0675](https://rustsec.org/advisories/RUSTSEC-2026-0675) (since withdrawn). The flaw affects only
+  P-521 signing, while the AWS SDK uses `ecdsa` with P-256 for SigV4a, so s3rm was not affected
 
 ### Added
 
@@ -40,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With `--target-profile` and only one of `--aws-config-file` and `--aws-shared-credentials-file`, the default location
   of the other file (e.g. `~/.aws/credentials`) is now read as well, as s3sync does. Previously only the specified file
   was used
+- aws-sdk-s3 `v1.163.0 -> v1.166.0`
+- Updated other dependencies
 
 ## [1.8.0] - 2026-12-06
 

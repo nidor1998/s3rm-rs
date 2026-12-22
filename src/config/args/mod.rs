@@ -240,6 +240,13 @@ This filter is applied after all other filters except tag filters.
 May require an extra API call per object to retrieve metadata.
 Delete markers have no metadata and are excluded from deletion when this filter is active.
 
+Metadata values (not keys) are percent-encoded before matching: write the encoded form in the pattern.
+Every character except A-Z a-z 0-9 - _ . ~ is encoded (space = %20, / = %2F, : = %3A, @ = %40).
+A plain pattern with the unencoded character does not match, so the object is not deleted.
+With a negative pattern such as ^(?!.*a/b) it is the opposite: the object IS DELETED.
+Digits and A-F in a pattern can also match inside the codes (e.g. [0-9] matches %20).
+Example: "note=do%20not%20delete"
+
 Example: "key1=(value1|value2),key2=value2""#)]
     pub filter_include_metadata_regex: Option<String>,
 
@@ -250,6 +257,12 @@ Keys (lowercase) must be sorted alphabetically and separated by commas.
 This filter is applied after all other filters except tag filters.
 May require an extra API call per object to retrieve metadata.
 Delete markers have no metadata and are excluded from deletion when this filter is active.
+
+Metadata values (not keys) are percent-encoded before matching: write the encoded form in the pattern.
+Every character except A-Z a-z 0-9 - _ . ~ is encoded (space = %20, / = %2F, : = %3A, @ = %40).
+A plain pattern with the unencoded character does not match, so the object IS DELETED.
+Digits and A-F in a pattern can also match inside the codes (e.g. [0-9] matches %20).
+Example: "note=do%20not%20delete"
 
 Example: "key1=(value1|value2),key2=value2""#)]
     pub filter_exclude_metadata_regex: Option<String>,
@@ -262,6 +275,13 @@ This filter is applied after all other filters.
 Requires an extra API call per object to retrieve tags.
 Delete markers cannot be tagged and are excluded from deletion when this filter is active.
 
+Tag keys and values are percent-encoded before matching: write the encoded form in the pattern.
+Every character except A-Z a-z 0-9 - _ . ~ is encoded (space = %20, / = %2F, : = %3A, @ = %40).
+A plain pattern with the unencoded character does not match, so the object is not deleted.
+With a negative pattern such as ^(?!.*a/b) it is the opposite: the object IS DELETED.
+Digits and A-F in a pattern can also match inside the codes (e.g. [0-9] matches %20).
+Example: "path=a%2Fb"
+
 Example: "key1=(value1|value2)&key2=value2""#)]
     pub filter_include_tag_regex: Option<String>,
 
@@ -272,6 +292,12 @@ Keys must be sorted alphabetically and separated by '&'.
 This filter is applied after all other filters.
 Requires an extra API call per object to retrieve tags.
 Delete markers cannot be tagged and are excluded from deletion when this filter is active.
+
+Tag keys and values are percent-encoded before matching: write the encoded form in the pattern.
+Every character except A-Z a-z 0-9 - _ . ~ is encoded (space = %20, / = %2F, : = %3A, @ = %40).
+A plain pattern with the unencoded character does not match, so the object IS DELETED.
+Digits and A-F in a pattern can also match inside the codes (e.g. [0-9] matches %20).
+Example: "path=a%2Fb"
 
 Example: "key1=(value1|value2)&key2=value2""#)]
     pub filter_exclude_tag_regex: Option<String>,

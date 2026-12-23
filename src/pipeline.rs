@@ -294,6 +294,12 @@ impl DeletionPipeline {
     ///
     /// If not called explicitly, `run()` will call it automatically.
     pub async fn check_prerequisites(&mut self) -> Result<()> {
+        // Config files that would be ignored could lead to another storage. Check them before
+        // the prompt, so that the user does not confirm a deletion with wrong settings.
+        if let Some(client_config) = &self.config.target_client_config {
+            client_config.check_profile_files().await?;
+        }
+
         // Safety checks (confirmation prompt, dry-run, force flag)
         let checker = SafetyChecker::new(&self.config);
         checker.check_before_deletion()?;

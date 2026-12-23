@@ -199,3 +199,91 @@ fn dry_run_unreachable_endpoint_exits_nonzero_without_panic() {
         "listing failure should be a normal error, not an abnormal termination"
     );
 }
+
+/// A custom config file that does not exist must stop the run even with access keys and a region.
+/// Otherwise its endpoint URL is lost and the requests go to AWS.
+#[test]
+fn missing_custom_config_file_exits_with_config_error() {
+    for option in ["--aws-config-file", "--aws-shared-credentials-file"] {
+        let output = Command::new(s3rm_bin())
+            .stdin(Stdio::null())
+            .args([
+                option,
+                "./test_data/test_config/nonexistent",
+                "--target-access-key",
+                "dummy",
+                "--target-secret-access-key",
+                "dummy",
+                "--target-region",
+                "us-east-1",
+                "--target-endpoint-url",
+                "https://anything.invalid",
+                "--force",
+                "s3://test-bucket/prefix/",
+            ])
+            .output()
+            .expect("failed to spawn s3rm");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+        assert!(stderr.contains("nonexistent"), "stderr: {stderr}");
+    }
+}
+
+/// AWS_PROFILE that the custom config file does not define must stop the run.
+#[test]
+fn undefined_aws_profile_with_custom_config_file_exits_with_config_error() {
+    let output = base_command()
+        .env("AWS_PROFILE", "nonexistent")
+        .args(["--target-endpoint-url", "https://anything.invalid"])
+        .args(["--force", "s3://test-bucket/prefix/"])
+        .output()
+        .expect("failed to spawn s3rm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("`nonexistent`"), "stderr: {stderr}");
+}
+
+/// A missing file in AWS_CONFIG_FILE is ignored by the SDK, but s3rm must say so by default.
+#[test]
+fn missing_file_in_aws_config_file_variable_is_reported() {
+    // Stops at the confirmation check, after the config files are checked.
+    let output = Command::new(s3rm_bin())
+        .stdin(Stdio::null())
+        .env_remove("RUST_LOG")
+        .env("AWS_CONFIG_FILE", "./test_data/test_config/nonexistent")
+        .args(["--target-access-key", "dummy"])
+        .args(["--target-secret-access-key", "dummy"])
+        .args(["--target-region", "us-east-1"])
+        .args(["--target-endpoint-url", "https://anything.invalid"])
+        .arg("s3://test-bucket/prefix/")
+        .output()
+        .expect("failed to spawn s3rm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("AWS_CONFIG_FILE"), "stderr: {stderr}");
+}
+
+/// A variable that limited the deletion in v1.9.0 must not be ignored silently.
+#[test]
+fn removed_env_var_exits_with_config_error() {
+    let output = base_command()
+        .env("KEEP_LATEST_ONLY", "true")
+        .args(["--target-endpoint-url", "https://anything.invalid"])
+        .args(["--delete-all-versions", "--force", "s3://test-bucket/"])
+        .output()
+        .expect("failed to spawn s3rm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("--keep-latest-only"), "stderr: {stderr}");
+
+    let output = Command::new(s3rm_bin())
+        .env("KEEP_LATEST_ONLY", "true")
+        .args(["--auto-complete-shell", "bash"])
+        .output()
+        .expect("failed to spawn s3rm");
+    assert_eq!(output.status.code(), Some(0));
+}

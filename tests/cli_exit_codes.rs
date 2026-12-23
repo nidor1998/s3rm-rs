@@ -291,19 +291,27 @@ fn removed_env_vars_exit_with_config_error() {
     assert!(!stderr.contains("secret-pattern"), "stderr: {stderr}");
 }
 
-/// DRY_RUN has been ignored since v1.9.0, but the user may still expect a dry run.
+/// These variables were already ignored in v1.9.0. They are rejected whatever their value is, even
+/// if the option is specified.
 #[test]
-fn dry_run_env_var_without_option_exits_with_config_error() {
-    let output = base_command()
-        .env("DRY_RUN", "true")
-        .args(["--target-endpoint-url", "https://anything.invalid"])
-        .args(["--force", "s3://test-bucket/"])
-        .output()
-        .expect("failed to spawn s3rm");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+fn env_vars_removed_in_v1_9_0_exit_with_config_error() {
+    for (name, value, option) in [
+        ("DRY_RUN", "true", "--dry-run"),
+        ("FORCE", "false", "--force"),
+        ("BATCH_SIZE", "100", "--batch-size"),
+        ("IF_MATCH", "", "--if-match"),
+    ] {
+        let output = base_command()
+            .env(name, value)
+            .args(["--target-endpoint-url", "https://anything.invalid"])
+            .args(["--force", "s3://test-bucket/"])
+            .output()
+            .expect("failed to spawn s3rm");
+        let stderr = String::from_utf8_lossy(&output.stderr);
 
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("DRY_RUN (--dry-run)"), "stderr: {stderr}");
+        assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
+        assert!(stderr.contains(&format!("{name} ({option})")), "{stderr}");
+    }
 }
 
 #[test]

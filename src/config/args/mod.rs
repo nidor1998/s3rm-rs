@@ -761,9 +761,7 @@ impl TryFrom<CLIArgs> for Config {
         let target = args.parse_target()?;
         // Generating a completion script deletes nothing, and shell profiles may run it.
         if args.auto_complete_shell.is_none() {
-            removed_env::check_removed_env_vars(args.dry_run, args.if_match, |name| {
-                std::env::var_os(name)
-            })?;
+            removed_env::check_removed_env_vars(|name| std::env::var_os(name))?;
         }
         let filter_config = args.build_filter_config()?;
         let target_client_config = args.build_client_config();

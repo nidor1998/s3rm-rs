@@ -18,8 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       even if the option is also specified on the command line. Ignoring it could make s3rm delete more objects than
       before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the variables to unset and the
       corresponding options.
-    - Of the variables that have not been read since v1.9.0, `DRY_RUN` and `IF_MATCH` are now also an error if they are
-      turned on (e.g. `true`) and the option is not specified. `FORCE` and `BATCH_SIZE` are still ignored.
+    - This includes `DRY_RUN`, `FORCE`, `BATCH_SIZE` and `IF_MATCH`, which have not been read since v1.9.0 and were
+      ignored in that version. These names are generic, so unset them for s3rm if they are set for another purpose
+      (e.g. `env -u FORCE s3rm ...`).
     - The options in the following sections are no longer read from environment variables: General, Filtering, Lua
       scripting support, Advanced and Dangerous.
     - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected.

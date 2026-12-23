@@ -1084,7 +1084,7 @@ Only the options in the following sections can also be set via environment varia
 
 In these sections, `--batch-size` and `-v`/`-q` are command-line only. `--aws-config-file` and `--aws-shared-credentials-file` are not read from environment variables by s3rm either; the AWS SDK itself reads `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`.
 
-The other options (e.g., `--delete-all-versions`, `--max-delete`, `--filter-*`) must be specified on the command line, so that a variable set for another purpose cannot change what s3rm deletes. If a variable that was supported up to v1.9.0 but no longer is (e.g., `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`) is set, s3rm exits with an error, whatever its value is and even if the option is also specified, so that it is not silently ignored. `DRY_RUN` and `IF_MATCH`, which have not been read since v1.9.0, are an error only if they are turned on and the option is not specified.
+The other options (e.g., `--delete-all-versions`, `--max-delete`, `--filter-*`) must be specified on the command line, so that a variable set for another purpose cannot change what s3rm deletes. If a variable that was supported in v1.9.0 or earlier but no longer is (e.g., `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`, `DRY_RUN`, `FORCE`, `BATCH_SIZE`, `IF_MATCH`) is set, s3rm exits with an error, whatever its value is and even if the option is also specified, so that it is not silently ignored.
 
 **Precedence:** CLI arguments > environment variables > defaults.
 

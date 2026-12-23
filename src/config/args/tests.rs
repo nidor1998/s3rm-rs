@@ -2020,13 +2020,11 @@ fn only_options_of_allowed_categories_are_read_from_env() {
     ];
     // The variable name BATCH_SIZE is too generic. AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE
     // are read by the SDK itself, which expands `~` and ignores a missing file.
-    // AWS_MAX_ATTEMPTS is a standard AWS SDK variable that is often set for other tools. The verbosity flags
-    // (-v/-q) have never been read from the environment.
-    const NO_ENV_OPTIONS: [&str; 6] = [
+    // The verbosity flags (-v/-q) have never been read from the environment.
+    const NO_ENV_OPTIONS: [&str; 5] = [
         "batch_size",
         "aws_config_file",
         "aws_shared_credentials_file",
-        "aws_max_attempts",
         "verbose",
         "quiet",
     ];
@@ -2104,83 +2102,4 @@ fn config_from_express_onezone_access_point_arn_target() {
         Config::try_from(cli).unwrap_err(),
         ERROR_MESSAGE_INVALID_TARGET
     );
-}
-
-#[test]
-fn removed_env_vars_that_limited_deletion_are_rejected() {
-    use clap::CommandFactory;
-
-    let args = parse_from_args(["s3rm", "s3://bucket/"]).unwrap();
-
-    // Every filter is covered, including one added later.
-    let command = CLIArgs::command();
-    let options = command.get_arguments().filter_map(|arg| arg.get_long());
-    let limits: Vec<_> = options
-        .filter(|name| {
-            name.starts_with("filter-")
-                || [
-                    "max-delete",
-                    "keep-latest-only",
-                    "dry-run",
-                    "if-match",
-                    "warn-as-error",
-                ]
-                .contains(name)
-        })
-        .collect();
-    assert!(limits.len() >= 18);
-    for option in limits {
-        let variable = option.to_ascii_uppercase().replace('-', "_");
-        let error = args
-            .check_removed_env_vars(|name| (name == variable).then(|| "true".into()))
-            .unwrap_err();
-        assert!(error.contains(&variable), "{error}");
-        assert!(error.contains(&format!("--{option} ")), "{error}");
-    }
-}
-
-#[test]
-fn removed_env_vars_without_effect_are_accepted() {
-    let args = parse_from_args(["s3rm", "s3://bucket/"]).unwrap();
-    assert!(args.check_removed_env_vars(|_| None).is_ok());
-    assert!(args.check_removed_env_vars(|_| Some("".into())).is_ok());
-    for value in ["false", "FALSE", "0", "off"] {
-        assert!(
-            args.check_removed_env_vars(|name| (name == "KEEP_LATEST_ONLY").then(|| value.into()))
-                .is_ok()
-        );
-    }
-    // Not a flag: `0` is a value.
-    assert!(
-        args.check_removed_env_vars(|name| (name == "FILTER_LARGER_SIZE").then(|| "0".into()))
-            .is_err()
-    );
-    // A standard AWS SDK variable that does not change what is deleted.
-    assert!(
-        args.check_removed_env_vars(|name| (name == "AWS_MAX_ATTEMPTS").then(|| "3".into()))
-            .is_ok()
-    );
-    // It widened the deletion, so ignoring it is safe.
-    assert!(
-        args.check_removed_env_vars(|name| (name == "DELETE_ALL_VERSIONS").then(|| "true".into()))
-            .is_ok()
-    );
-
-    // The option on the command line takes precedence over the variable, as before.
-    let args = parse_from_args(["s3rm", "--max-delete", "5", "s3://bucket/"]).unwrap();
-    assert!(
-        args.check_removed_env_vars(|name| (name == "MAX_DELETE").then(|| "10".into()))
-            .is_ok()
-    );
-    for (option, variable) in [
-        ("--dry-run", "DRY_RUN"),
-        ("--if-match", "IF_MATCH"),
-        ("--warn-as-error", "WARN_AS_ERROR"),
-    ] {
-        let args = parse_from_args(["s3rm", option, "s3://bucket/"]).unwrap();
-        assert!(
-            args.check_removed_env_vars(|name| (name == variable).then(|| "true".into()))
-                .is_ok()
-        );
-    }
 }

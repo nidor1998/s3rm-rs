@@ -24,6 +24,7 @@ use shadow_rs::shadow;
 #[cfg(feature = "version")]
 shadow!(build);
 
+mod removed_env;
 mod value_parser;
 
 #[cfg(test)]
@@ -456,10 +457,8 @@ Delete markers have no size and are excluded from deletion when this filter is a
     // -----------------------------------------------------------------------
     // Retry options (same as s3sync)
     // -----------------------------------------------------------------------
-    // Not read from AWS_MAX_ATTEMPTS: it is a standard AWS SDK variable that is often set for other
-    // tools. It is ignored without an error, because it does not change what is deleted.
     /// Maximum retry attempts for AWS SDK operations
-    #[arg(long, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, help_heading = "Retry Options")]
+    #[arg(long, env, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, help_heading = "Retry Options")]
     pub aws_max_attempts: u32,
 
     /// Initial backoff in milliseconds for retries
@@ -625,115 +624,6 @@ where
 // ---------------------------------------------------------------------------
 
 impl CLIArgs {
-    /// Returns an error if an environment variable that limited the deletion in v1.9.0 or
-    /// earlier (`DRY_RUN` and `IF_MATCH`: before v1.9.0) is still set and its option is not specified. Ignoring it silently would delete
-    /// more objects than before.
-    fn check_removed_env_vars(
-        &self,
-        get_env: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<(), String> {
-        // (variable, whether its option is specified, whether the option is a flag)
-        let mut limits = vec![
-            ("MAX_DELETE", self.max_delete.is_some(), false),
-            ("KEEP_LATEST_ONLY", self.keep_latest_only, true),
-            ("DRY_RUN", self.dry_run, true),
-            ("IF_MATCH", self.if_match, true),
-            // Stops the deletion when objects fail to be deleted.
-            ("WARN_AS_ERROR", self.warn_as_error, true),
-            (
-                "FILTER_DELETE_MARKER_ONLY",
-                self.filter_delete_marker_only,
-                true,
-            ),
-            (
-                "FILTER_INCLUDE_REGEX",
-                self.filter_include_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_EXCLUDE_REGEX",
-                self.filter_exclude_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_INCLUDE_CONTENT_TYPE_REGEX",
-                self.filter_include_content_type_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_EXCLUDE_CONTENT_TYPE_REGEX",
-                self.filter_exclude_content_type_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_INCLUDE_METADATA_REGEX",
-                self.filter_include_metadata_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_EXCLUDE_METADATA_REGEX",
-                self.filter_exclude_metadata_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_INCLUDE_TAG_REGEX",
-                self.filter_include_tag_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_EXCLUDE_TAG_REGEX",
-                self.filter_exclude_tag_regex.is_some(),
-                false,
-            ),
-            (
-                "FILTER_MTIME_BEFORE",
-                self.filter_mtime_before.is_some(),
-                false,
-            ),
-            (
-                "FILTER_MTIME_AFTER",
-                self.filter_mtime_after.is_some(),
-                false,
-            ),
-            (
-                "FILTER_SMALLER_SIZE",
-                self.filter_smaller_size.is_some(),
-                false,
-            ),
-            (
-                "FILTER_LARGER_SIZE",
-                self.filter_larger_size.is_some(),
-                false,
-            ),
-        ];
-        #[cfg(feature = "lua_support")]
-        limits.push((
-            "FILTER_CALLBACK_LUA_SCRIPT",
-            self.filter_callback_lua_script.is_some(),
-            false,
-        ));
-        // Keeps the vector mutable without the feature as well.
-        limits.retain(|(_, is_specified, _)| !is_specified);
-
-        for (name, _, is_flag) in limits {
-            let Some(value) = get_env(name) else {
-                continue;
-            };
-            let value = value.to_string_lossy().to_ascii_lowercase();
-            let is_off = value.is_empty()
-                || (is_flag && ["false", "f", "no", "n", "off", "0"].contains(&value.as_str()));
-            if !is_off {
-                return Err(format!(
-                    "The environment variable {name} is no longer read, so more objects than intended could be deleted. \
-                     Specify --{} instead, or unset the variable.",
-                    name.to_ascii_lowercase().replace('_', "-")
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
     fn build_filter_config(&self) -> Result<FilterConfig, String> {
         // value_parser already validated regexes at parse time
         let compile_regex = |pattern: &Option<String>| -> Option<Regex> {
@@ -869,9 +759,11 @@ impl TryFrom<CLIArgs> for Config {
     #[allow(clippy::needless_late_init)]
     fn try_from(args: CLIArgs) -> Result<Self, Self::Error> {
         let target = args.parse_target()?;
-        // Printing a completion script deletes nothing.
+        // Generating a completion script deletes nothing, and shell profiles may run it.
         if args.auto_complete_shell.is_none() {
-            args.check_removed_env_vars(|name| std::env::var_os(name))?;
+            removed_env::check_removed_env_vars(args.dry_run, args.if_match, |name| {
+                std::env::var_os(name)
+            })?;
         }
         let filter_config = args.build_filter_config()?;
         let target_client_config = args.build_client_config();

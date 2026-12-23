@@ -1082,9 +1082,9 @@ For more information, see `s3rm --help`.
 
 Only the options in the following sections can also be set via environment variables: [Tracing/Logging](#tracinglogging), [AWS Configuration](#aws-configuration), [Performance](#performance), [Retry Options](#retry-options) and [Timeout Options](#timeout-options). The environment variable name matches the long option name in `SCREAMING_SNAKE_CASE` with hyphens converted to underscores (e.g., `--worker-size` becomes `WORKER_SIZE`, `--force-retry-count` becomes `FORCE_RETRY_COUNT`).
 
-In these sections, `--batch-size`, `--aws-max-attempts` and `-v`/`-q` are command-line only (`AWS_MAX_ATTEMPTS` is ignored). `--aws-config-file` and `--aws-shared-credentials-file` are not read from environment variables by s3rm either; the AWS SDK itself reads `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`.
+In these sections, `--batch-size` and `-v`/`-q` are command-line only. `--aws-config-file` and `--aws-shared-credentials-file` are not read from environment variables by s3rm either; the AWS SDK itself reads `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`.
 
-The other options (e.g., `--delete-all-versions`, `--max-delete`, `--filter-*`) must be specified on the command line, so that a variable set for another purpose cannot change what s3rm deletes. If a variable that limited the deletion in v1.9.0 or earlier (`DRY_RUN`, `IF_MATCH`, `KEEP_LATEST_ONLY`, `MAX_DELETE`, `WARN_AS_ERROR` or `FILTER_*`) is set and its option is not specified, s3rm exits with an error. The other variables are ignored without a warning.
+The other options (e.g., `--delete-all-versions`, `--max-delete`, `--filter-*`) must be specified on the command line, so that a variable set for another purpose cannot change what s3rm deletes. If a variable that was supported up to v1.9.0 but no longer is (e.g., `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`) is set, s3rm exits with an error, whatever its value is and even if the option is also specified, so that it is not silently ignored. `DRY_RUN` and `IF_MATCH`, which have not been read since v1.9.0, are an error only if they are turned on and the option is not specified.
 
 **Precedence:** CLI arguments > environment variables > defaults.
 

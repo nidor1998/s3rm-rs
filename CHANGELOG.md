@@ -11,19 +11,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
   AWS Configuration, Performance, Tracing/Logging, Retry Options and Timeout Options (except `--batch-size`, which has
-  not been read since v1.9.0, `--aws-config-file` / `--aws-shared-credentials-file` and `--aws-max-attempts`). A variable set for an
+  not been read since v1.9.0, and `--aws-config-file` / `--aws-shared-credentials-file`). A variable set for an
   unrelated purpose could silently change what s3rm deletes, or run a Lua script. Set the other options on the command
   line instead.
-    - If a variable that limited the deletion (`KEEP_LATEST_ONLY`, `MAX_DELETE`, `WARN_AS_ERROR` or `FILTER_*`,
-      e.g. `FILTER_EXCLUDE_REGEX`) is still set and its option is not specified, s3rm now exits with an error, because it
-      would otherwise delete more objects than before. Specify the option on the command line, or unset the variable.
-      This also applies to `DRY_RUN` and `IF_MATCH`, which have been ignored since v1.9.0.
-    - The variables of the remaining options are now ignored without a warning. Check your environment before updating.
+    - s3rm now exits with an error (exit code `2`) if a variable that is no longer read is set, whatever its value is,
+      even if the option is also specified on the command line. Ignoring it could make s3rm delete more objects than
+      before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the variables to unset and the
+      corresponding options.
+    - Of the variables that have not been read since v1.9.0, `DRY_RUN` and `IF_MATCH` are now also an error if they are
+      turned on (e.g. `true`) and the option is not specified. `FORCE` and `BATCH_SIZE` are still ignored.
     - The options in the following sections are no longer read from environment variables: General, Filtering, Lua
       scripting support, Advanced and Dangerous.
-    - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected, except
-      `AWS_MAX_ATTEMPTS`, which is now ignored without an error, because it is often set for other tools. Use
-      `--aws-max-attempts` instead; otherwise the default (10) is used.
+    - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected.
     - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
       `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
       missing file is ignored, but s3rm logs a warning. Before, with `--target-profile`, s3rm read the path as is and

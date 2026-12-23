@@ -266,24 +266,68 @@ fn missing_file_in_aws_config_file_variable_is_reported() {
     assert!(stderr.contains("AWS_CONFIG_FILE"), "stderr: {stderr}");
 }
 
-/// A variable that limited the deletion in v1.9.0 must not be ignored silently.
+/// Variables that were read up to v1.9.0 must not be ignored silently, even if the option is
+/// specified.
 #[test]
-fn removed_env_var_exits_with_config_error() {
+fn removed_env_vars_exit_with_config_error() {
     let output = base_command()
-        .env("KEEP_LATEST_ONLY", "true")
+        .env("MAX_DELETE", "10")
+        .env("FILTER_EXCLUDE_REGEX", "secret-pattern")
         .args(["--target-endpoint-url", "https://anything.invalid"])
-        .args(["--delete-all-versions", "--force", "s3://test-bucket/"])
+        .args(["--max-delete", "5", "--force", "s3://test-bucket/"])
         .output()
         .expect("failed to spawn s3rm");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(stderr.contains("--keep-latest-only"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("MAX_DELETE (--max-delete)"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("FILTER_EXCLUDE_REGEX (--filter-exclude-regex)"),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("secret-pattern"), "stderr: {stderr}");
+}
 
+/// DRY_RUN has been ignored since v1.9.0, but the user may still expect a dry run.
+#[test]
+fn dry_run_env_var_without_option_exits_with_config_error() {
+    let output = base_command()
+        .env("DRY_RUN", "true")
+        .args(["--target-endpoint-url", "https://anything.invalid"])
+        .args(["--force", "s3://test-bucket/"])
+        .output()
+        .expect("failed to spawn s3rm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("DRY_RUN (--dry-run)"), "stderr: {stderr}");
+}
+
+#[test]
+fn auto_complete_shell_ignores_removed_env_vars() {
     let output = Command::new(s3rm_bin())
-        .env("KEEP_LATEST_ONLY", "true")
+        .env("MAX_DELETE", "10")
         .args(["--auto-complete-shell", "bash"])
         .output()
         .expect("failed to spawn s3rm");
+
     assert_eq!(output.status.code(), Some(0));
+    assert!(!output.stdout.is_empty());
+}
+
+/// AWS_MAX_ATTEMPTS is read into --aws-max-attempts, so an invalid value is rejected.
+#[test]
+fn aws_max_attempts_is_read_from_env() {
+    let output = base_command()
+        .env("AWS_MAX_ATTEMPTS", "invalid")
+        .arg("s3://test-bucket/")
+        .output()
+        .expect("failed to spawn s3rm");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(stderr.contains("--aws-max-attempts"), "stderr: {stderr}");
 }

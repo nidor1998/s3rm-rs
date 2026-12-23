@@ -447,7 +447,7 @@ mod tests {
     fn config_for_target_client_config_matches_cli_defaults() {
         // Compare against the defaults declared on the clap arguments rather
         // than a parsed CLI config, so the test does not depend on environment
-        // variables (clap `env`) such as TARGET_REGION or WORKER_SIZE.
+        // variables (clap `env`) such as TARGET_REGION or AWS_MAX_ATTEMPTS.
         let cmd = <crate::config::args::CLIArgs as clap::CommandFactory>::command();
         let default_of = |id: &str| -> Option<String> {
             let arg = cmd

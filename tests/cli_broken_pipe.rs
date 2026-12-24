@@ -12,11 +12,10 @@
 //! panic ("failed printing to stdout: Broken pipe") and never die of SIGPIPE
 //! (which would surface here as `status.code() == None`).
 
-use std::process::{Command, Stdio};
+mod cli_common;
 
-fn s3rm() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_s3rm"))
-}
+use cli_common::s3rm_command;
+use std::process::{Command, Stdio};
 
 /// Run `cmd` with a pre-closed stdout pipe and return (exit_code, stderr).
 fn run_with_closed_stdout(cmd: &mut Command) -> (Option<i32>, String) {
@@ -73,7 +72,8 @@ fn assert_exits_zero_without_panic(code: Option<i32>, stderr: &str, what: &str) 
 #[test]
 fn completion_script_with_closed_stdout_exits_zero() {
     for shell in ["bash", "zsh", "fish"] {
-        let (code, stderr) = run_with_closed_stdout(s3rm().args(["--auto-complete-shell", shell]));
+        let (code, stderr) =
+            run_with_closed_stdout(s3rm_command().args(["--auto-complete-shell", shell]));
         assert_exits_zero_without_panic(code, &stderr, &format!("--auto-complete-shell {shell}"));
     }
 }
@@ -83,10 +83,10 @@ fn completion_script_with_closed_stdout_exits_zero() {
 /// Pinned here so a clap regression would be caught.
 #[test]
 fn help_and_version_with_closed_stdout_exit_zero() {
-    let (code, stderr) = run_with_closed_stdout(s3rm().arg("--help"));
+    let (code, stderr) = run_with_closed_stdout(s3rm_command().arg("--help"));
     assert_exits_zero_without_panic(code, &stderr, "--help");
 
-    let (code, stderr) = run_with_closed_stdout(s3rm().arg("--version"));
+    let (code, stderr) = run_with_closed_stdout(s3rm_command().arg("--version"));
     assert_exits_zero_without_panic(code, &stderr, "--version");
 }
 
@@ -95,7 +95,7 @@ fn help_and_version_with_closed_stdout_exit_zero() {
 /// become a panic or SIGPIPE death.
 #[test]
 fn config_error_with_closed_stderr_still_exits_two() {
-    let code = run_with_closed_stdout_and_stderr(s3rm().arg("s3:///prefix"));
+    let code = run_with_closed_stdout_and_stderr(s3rm_command().arg("s3:///prefix"));
     assert_eq!(
         code,
         Some(2),
@@ -114,7 +114,7 @@ fn config_error_with_closed_stderr_still_exits_two() {
 #[test]
 fn deletion_summary_with_closed_stderr_exits_through_normal_error_path() {
     let code = run_with_closed_stdout_and_stderr(
-        s3rm()
+        s3rm_command()
             .arg("--dry-run")
             .arg("--aws-config-file")
             .arg("./test_data/test_config/config")

@@ -2004,24 +2004,41 @@ fn config_rejects_event_lua_script_that_does_not_compile() {
     );
 }
 
-// These option names are too generic to be read from the environment: a variable such as
-// FORCE, DRY_RUN or BATCH_SIZE may be set by a shell, a CI system or another tool for an
-// unrelated purpose, and would silently change what s3rm does.
+// Only the options for connecting to the storage, performance, logging, retry and timeout are read
+// from the environment. The others decide what is deleted, so a variable set for an unrelated
+// purpose must not silently change them.
 #[test]
-fn generic_option_names_are_not_read_from_env() {
+fn only_options_of_allowed_categories_are_read_from_env() {
     use clap::CommandFactory;
 
-    const NO_ENV_OPTIONS: [&str; 4] = ["dry_run", "force", "batch_size", "if_match"];
+    const ENV_CATEGORIES: [&str; 5] = [
+        "AWS Configuration",
+        "Performance",
+        "Tracing/Logging",
+        "Retry Options",
+        "Timeout Options",
+    ];
+    // The variable name BATCH_SIZE is too generic. AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE
+    // are read by the SDK itself, which expands `~` and ignores a missing file.
+    // The verbosity flags (-v/-q) have never been read from the environment.
+    const NO_ENV_OPTIONS: [&str; 5] = [
+        "batch_size",
+        "aws_config_file",
+        "aws_shared_credentials_file",
+        "verbose",
+        "quiet",
+    ];
 
-    let command = CLIArgs::command();
-    for name in NO_ENV_OPTIONS {
-        let arg = command
-            .get_arguments()
-            .find(|arg| arg.get_id() == name)
-            .unwrap_or_else(|| panic!("option {name} not found"));
-        assert!(
-            arg.get_env().is_none(),
-            "option {name} must not be read from an environment variable"
+    for arg in CLIArgs::command().get_arguments() {
+        let name = arg.get_id().as_str();
+        let expected = arg
+            .get_help_heading()
+            .is_some_and(|heading| ENV_CATEGORIES.contains(&heading))
+            && !NO_ENV_OPTIONS.contains(&name);
+        assert_eq!(
+            arg.get_env().is_some(),
+            expected,
+            "unexpected environment variable support of option {name}"
         );
     }
 }
@@ -2085,4 +2102,51 @@ fn config_from_express_onezone_access_point_arn_target() {
         Config::try_from(cli).unwrap_err(),
         ERROR_MESSAGE_INVALID_TARGET
     );
+}
+
+// Renaming one of these variables would silently ignore the setting of the user.
+#[test]
+fn names_of_env_vars_are_unchanged() {
+    use clap::CommandFactory;
+
+    const ENV_VARS: [&str; 28] = [
+        "ALLOW_PARALLEL_LISTINGS_IN_EXPRESS_ONE_ZONE",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_SDK_TRACING",
+        "CONNECT_TIMEOUT_MILLISECONDS",
+        "DISABLE_COLOR_TRACING",
+        "DISABLE_STALLED_STREAM_PROTECTION",
+        "FORCE_RETRY_COUNT",
+        "FORCE_RETRY_INTERVAL_MILLISECONDS",
+        "INITIAL_BACKOFF_MILLISECONDS",
+        "JSON_TRACING",
+        "MAX_PARALLEL_LISTINGS",
+        "MAX_PARALLEL_LISTING_MAX_DEPTH",
+        "OBJECT_LISTING_QUEUE_SIZE",
+        "OPERATION_ATTEMPT_TIMEOUT_MILLISECONDS",
+        "OPERATION_TIMEOUT_MILLISECONDS",
+        "RATE_LIMIT_OBJECTS",
+        "READ_TIMEOUT_MILLISECONDS",
+        "SPAN_EVENTS_TRACING",
+        "TARGET_ACCELERATE",
+        "TARGET_ACCESS_KEY",
+        "TARGET_ENDPOINT_URL",
+        "TARGET_FORCE_PATH_STYLE",
+        "TARGET_PROFILE",
+        "TARGET_REGION",
+        "TARGET_REQUEST_PAYER",
+        "TARGET_SECRET_ACCESS_KEY",
+        "TARGET_SESSION_TOKEN",
+        "WORKER_SIZE",
+    ];
+
+    let command = CLIArgs::command();
+    let mut env_vars: Vec<&str> = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_env())
+        .map(|name| name.to_str().unwrap())
+        .collect();
+    env_vars.sort_unstable();
+
+    assert_eq!(env_vars, ENV_VARS);
 }

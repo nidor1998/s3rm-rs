@@ -24,6 +24,7 @@ use shadow_rs::shadow;
 #[cfg(feature = "version")]
 shadow!(build);
 
+mod removed_env;
 mod value_parser;
 
 #[cfg(test)]
@@ -143,21 +144,20 @@ pub struct CLIArgs {
     pub force: bool,
 
     /// Hide the progress bar
-    #[arg(long, env, default_value_t = DEFAULT_SHOW_NO_PROGRESS, help_heading = "General")]
+    #[arg(long, default_value_t = DEFAULT_SHOW_NO_PROGRESS, help_heading = "General")]
     pub show_no_progress: bool,
 
     /// Delete all versions of matching objects, including delete markers
-    #[arg(long, env, default_value_t = DEFAULT_DELETE_ALL_VERSIONS, help_heading = "General")]
+    #[arg(long, default_value_t = DEFAULT_DELETE_ALL_VERSIONS, help_heading = "General")]
     pub delete_all_versions: bool,
 
     /// Stop deleting after this many objects have been deleted
-    #[arg(long, env, value_parser = clap::value_parser!(u64).range(1..), help_heading = "General")]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "General")]
     pub max_delete: Option<u64>,
 
     /// Keep only the latest version of each object, deleting all older versions
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_KEEP_LATEST_ONLY,
         requires = "delete_all_versions",
         conflicts_with_all = [
@@ -188,7 +188,6 @@ pub struct CLIArgs {
     /// (markers have a last-modified time).
     #[arg(
         long,
-        env,
         default_value_t = false,
         requires = "delete_all_versions",
         conflicts_with_all = [
@@ -209,15 +208,15 @@ pub struct CLIArgs {
     // Filter options (same as s3sync)
     // -----------------------------------------------------------------------
     /// Delete only objects whose key matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering")]
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering")]
     pub filter_include_regex: Option<String>,
 
     /// Skip objects whose key matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering")]
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering")]
     pub filter_exclude_regex: Option<String>,
 
     /// Delete only objects whose content type matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Delete only objects whose content type matches this regular expression.
 This filter is applied after key, size, and time filters.
 May require an extra API call per object to retrieve content type.
@@ -225,7 +224,7 @@ Delete markers have no content type and are excluded from deletion when this fil
     pub filter_include_content_type_regex: Option<String>,
 
     /// Skip objects whose content type matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Skip objects whose content type matches this regular expression.
 This filter is applied after key, size, and time filters.
 May require an extra API call per object to retrieve content type.
@@ -233,7 +232,7 @@ Delete markers have no content type and are excluded from deletion when this fil
     pub filter_exclude_content_type_regex: Option<String>,
 
     /// Delete only objects whose user-defined metadata matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Delete only objects whose user-defined metadata matches this regular expression.
 Keys (lowercase) must be sorted alphabetically and separated by commas.
 This filter is applied after all other filters except tag filters.
@@ -251,7 +250,7 @@ Example: "key1=(value1|value2),key2=value2""#)]
     pub filter_include_metadata_regex: Option<String>,
 
     /// Skip objects whose user-defined metadata matches this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Skip objects whose user-defined metadata matches this regular expression.
 Keys (lowercase) must be sorted alphabetically and separated by commas.
 This filter is applied after all other filters except tag filters.
@@ -268,7 +267,7 @@ Example: "key1=(value1|value2),key2=value2""#)]
     pub filter_exclude_metadata_regex: Option<String>,
 
     /// Delete only objects whose tags match this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Delete only objects whose tags match this regular expression.
 Keys must be sorted alphabetically and separated by '&'.
 This filter is applied after all other filters.
@@ -286,7 +285,7 @@ Example: "key1=(value1|value2)&key2=value2""#)]
     pub filter_include_tag_regex: Option<String>,
 
     /// Skip objects whose tags match this regex
-    #[arg(long, env, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = value_parser::regex::parse_regex, help_heading = "Filtering",
         long_help = r#"Skip objects whose tags match this regular expression.
 Keys must be sorted alphabetically and separated by '&'.
 This filter is applied after all other filters.
@@ -305,7 +304,6 @@ Example: "key1=(value1|value2)&key2=value2""#)]
     /// Delete only objects modified before this time
     #[arg(
         long,
-        env,
         value_parser = parse_rfc3339_utc,
         help_heading = "Filtering",
         long_help = r#"Delete only objects older than the given time (RFC 3339 format).
@@ -316,7 +314,6 @@ Example: 2023-02-19T12:00:00Z"#
     /// Delete only objects modified at or after this time
     #[arg(
         long,
-        env,
         value_parser = parse_rfc3339_utc,
         help_heading = "Filtering",
         long_help = r#"Delete only objects newer than or equal to the given time (RFC 3339 format).
@@ -327,7 +324,6 @@ Example: 2023-02-19T12:00:00Z"#
     /// Delete only objects smaller than this size
     #[arg(
         long,
-        env,
         value_parser = value_parser::human_bytes::check_human_bytes,
         help_heading = "Filtering",
         long_help = r#"Delete only objects smaller than the given size.
@@ -340,7 +336,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     /// Delete only objects larger than or equal to this size
     #[arg(
         long,
-        env,
         value_parser = value_parser::human_bytes::check_human_bytes,
         help_heading = "Filtering",
         long_help = r#"Delete only objects larger than or equal to the given size.
@@ -378,12 +373,14 @@ Delete markers have no size and are excluded from deletion when this filter is a
     // -----------------------------------------------------------------------
     // AWS configuration (target-only, adapted from s3sync)
     // -----------------------------------------------------------------------
+    // Not read from AWS_CONFIG_FILE / AWS_SHARED_CREDENTIALS_FILE: the SDK reads them itself, with
+    // `~` expanded and a missing file treated as empty. A path given here is read as is and must exist.
     /// Path to the AWS config file
-    #[arg(long, env, help_heading = "AWS Configuration")]
+    #[arg(long, help_heading = "AWS Configuration")]
     pub aws_config_file: Option<PathBuf>,
 
     /// Path to the AWS shared credentials file
-    #[arg(long, env, help_heading = "AWS Configuration")]
+    #[arg(long, help_heading = "AWS Configuration")]
     pub aws_shared_credentials_file: Option<PathBuf>,
 
     /// Target AWS CLI profile
@@ -502,7 +499,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         value_parser = value_parser::file_exist::is_file_exist,
         help_heading = "Lua scripting support",
         long_help = "Path to a Lua script used as a filter callback.\nThe script is called for each object and must return true to delete the object."
@@ -513,7 +509,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         value_parser = value_parser::file_exist::is_file_exist,
         help_heading = "Lua scripting support",
         long_help = "Path to a Lua script used as an event callback.\nThe script receives deletion events such as progress, errors, and completion."
@@ -524,7 +519,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         conflicts_with_all = ["allow_lua_unsafe_vm"],
         default_value_t = DEFAULT_ALLOW_LUA_OS_LIBRARY,
         help_heading = "Lua scripting support",
@@ -536,7 +530,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         default_value = DEFAULT_LUA_VM_MEMORY_LIMIT,
         value_parser = value_parser::human_bytes::check_human_bytes,
         help_heading = "Lua scripting support",
@@ -548,7 +541,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_LUA_CALLBACK_TIMEOUT,
         value_parser = clap::value_parser!(u64),
         help_heading = "Lua scripting support",
@@ -564,15 +556,15 @@ Delete markers have no size and are excluded from deletion when this filter is a
     pub if_match: bool,
 
     /// Treat warnings as errors (exit code 1 instead of 3)
-    #[arg(long, env, default_value_t = DEFAULT_WARN_AS_ERROR, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_WARN_AS_ERROR, help_heading = "Advanced")]
     pub warn_as_error: bool,
 
     /// Maximum number of objects returned in a single list object request
-    #[arg(long, env, default_value_t = DEFAULT_MAX_KEYS, value_parser = clap::value_parser!(i32).range(1..=32767), help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_MAX_KEYS, value_parser = clap::value_parser!(i32).range(1..=32767), help_heading = "Advanced")]
     pub max_keys: i32,
 
     /// Generate shell completions for the given shell
-    #[arg(long, env, help_heading = "Advanced")]
+    #[arg(long, help_heading = "Advanced")]
     pub auto_complete_shell: Option<clap_complete::shells::Shell>,
 
     // -----------------------------------------------------------------------
@@ -582,7 +574,6 @@ Delete markers have no size and are excluded from deletion when this filter is a
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         conflicts_with_all = ["allow_lua_os_library"],
         default_value_t = DEFAULT_ALLOW_LUA_UNSAFE_VM,
         help_heading = "Dangerous",
@@ -768,6 +759,10 @@ impl TryFrom<CLIArgs> for Config {
     #[allow(clippy::needless_late_init)]
     fn try_from(args: CLIArgs) -> Result<Self, Self::Error> {
         let target = args.parse_target()?;
+        // Generating a completion script deletes nothing, and shell profiles may run it.
+        if args.auto_complete_shell.is_none() {
+            removed_env::check_removed_env_vars(|name| std::env::var_os(name))?;
+        }
         let filter_config = args.build_filter_config()?;
         let target_client_config = args.build_client_config();
         let tracing_config = args.build_tracing_config(args.dry_run);

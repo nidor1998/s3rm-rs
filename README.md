@@ -285,7 +285,7 @@ s3rm is designed to adapt to a wide range of deletion scenarios:
 - **S3-compatible services (best-effort)** — `--target-endpoint-url` and `--target-force-path-style` are available for use with MinIO, Wasabi, Cloudflare R2, and other S3-compatible storage. Such services are generally usable, but they are not part of the official test matrix, so behavior can differ between services. See [Custom endpoint](#custom-endpoint).
 - **S3 Express One Zone** — automatically detects Express One Zone directory buckets and adjusts listing behavior accordingly. See [S3 Express One Zone support](#s3-express-one-zone-support).
 - **CLI and library** — use s3rm as a standalone CLI tool or embed it as a Rust library in your own applications with custom filter and event callbacks.
-- **Configurable everything** — worker count (1 to 65,535), batch size (1 to 1,000), retry attempts, rate limiting, timeouts, parallel listing depth, and more. All options can be set via CLI flags, and most via environment variables.
+- **Configurable everything** — worker count (1 to 65,535), batch size (1 to 1,000), retry attempts, rate limiting, timeouts, parallel listing depth, and more. All options can be set via CLI flags, and most of the connection, performance, logging, retry and timeout options also via environment variables.
 - **Cross-platform** — pre-built binaries for Linux (glibc and musl), Windows, and macOS on both x86_64 and ARM64.
 
 ### Observability
@@ -1080,9 +1080,11 @@ For more information, see `s3rm --help`.
 |--------|---------|-------------|
 | `--allow-lua-unsafe-vm` | `false` | Remove all Lua sandbox restrictions |
 
-Most options can also be set via environment variables. The environment variable name matches the long option name in `SCREAMING_SNAKE_CASE` with hyphens converted to underscores (e.g., `--worker-size` becomes `WORKER_SIZE`, `--aws-max-attempts` becomes `AWS_MAX_ATTEMPTS`, `--filter-include-regex` becomes `FILTER_INCLUDE_REGEX`).
+Only the options in the following sections can also be set via environment variables: [Tracing/Logging](#tracinglogging), [AWS Configuration](#aws-configuration), [Performance](#performance), [Retry Options](#retry-options) and [Timeout Options](#timeout-options). The environment variable name matches the long option name in `SCREAMING_SNAKE_CASE` with hyphens converted to underscores (e.g., `--worker-size` becomes `WORKER_SIZE`, `--force-retry-count` becomes `FORCE_RETRY_COUNT`).
 
-Options whose names are too generic (`--dry-run`, `--force`, `--batch-size`, `--if-match`) are not read from environment variables, to avoid conflicts with variables set for other purposes. The target and `-v`/`-q` are also command-line only.
+In these sections, `--batch-size` and `-v`/`-q` are command-line only. `--aws-config-file` and `--aws-shared-credentials-file` are not read from environment variables by s3rm either; the AWS SDK itself reads `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`.
+
+The other options (e.g., `--delete-all-versions`, `--max-delete`, `--filter-*`) must be specified on the command line, so that a variable set for another purpose cannot change what s3rm deletes. If a variable that was supported in v1.9.0 or earlier but no longer is (e.g., `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`, `DRY_RUN`, `FORCE`, `BATCH_SIZE`, `IF_MATCH`) is set, s3rm exits with an error, whatever its value is and even if the option is also specified, so that it is not silently ignored.
 
 **Precedence:** CLI arguments > environment variables > defaults.
 

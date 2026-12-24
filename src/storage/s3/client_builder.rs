@@ -2,12 +2,18 @@ use aws_config::meta::region::{ProvideRegion, RegionProviderChain};
 use aws_config::retry::RetryConfig;
 use aws_config::{BehaviorVersion, ConfigLoader};
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use aws_runtime::fs_util::{Os, home_dir};
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Builder;
 use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
+use tracing::warn;
+
 use crate::config::ClientConfig;
+use crate::types::error::S3rmError;
 use aws_smithy_runtime_api::client::stalled_stream_protection::StalledStreamProtectionConfig;
 use aws_smithy_types::timeout::TimeoutConfig;
 use aws_types::SdkConfig;
@@ -66,7 +72,7 @@ impl ClientConfig {
         };
         // Read the same files as the SDK config, so that the addressing style does not come
         // from a different file than the endpoint URL and the region.
-        let profile_files = self.sdk_config_profile_files().unwrap_or_default();
+        let profile_files = self.build_profile_files().unwrap_or_default();
 
         // An unreadable or invalid config file is reported by the SDK when it matters.
         let Ok(profile_set) =
@@ -80,6 +86,92 @@ impl ClientConfig {
             .get("s3")
             .and_then(parse_s3_addressing_style)
             .is_some_and(|addressing_style| addressing_style.eq_ignore_ascii_case("path"))
+    }
+
+    /// Checks that the AWS config files this config refers to can take effect.
+    ///
+    /// The SDK treats a file it cannot load and a profile it cannot find as empty settings, and
+    /// only logs a warning that is hidden by default. The endpoint URL in the file would then be
+    /// lost, and objects would be deleted from a different storage than intended.
+    ///
+    /// Returns an error if a custom file cannot be loaded or does not define the selected
+    /// profile. For a file given by `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE`, only a
+    /// warning is logged, because ignoring a missing file is the behavior of the SDK and the
+    /// AWS CLI.
+    pub(crate) async fn check_profile_files(&self) -> Result<()> {
+        for message in self
+            .check_profile_files_with(&Fs::real(), &Env::real())
+            .await?
+        {
+            warn!("{message}");
+        }
+        Ok(())
+    }
+
+    // Returns the warnings.
+    async fn check_profile_files_with(&self, fs: &Fs, env: &Env) -> Result<Vec<String>> {
+        let location = &self.client_config_location;
+
+        let mut warnings = Vec::new();
+        for (custom_file, env_name) in [
+            (&location.aws_config_file, "AWS_CONFIG_FILE"),
+            (
+                &location.aws_shared_credentials_file,
+                "AWS_SHARED_CREDENTIALS_FILE",
+            ),
+        ] {
+            // The SDK does not read the variable if the custom file is specified.
+            if custom_file.is_some() {
+                continue;
+            }
+            if let Ok(path) = env.get(env_name) {
+                if let Err(e) = fs.read_to_end(expand_home(&path, env)).await {
+                    warnings.push(format!(
+                        "The file specified by {env_name} is ignored because it cannot be read: {path}: {e}"
+                    ));
+                }
+            }
+        }
+
+        let Some(profile_files) = self.build_profile_files() else {
+            return Ok(warnings);
+        };
+
+        let target_profile = match &self.credential {
+            crate::types::S3Credentials::Profile(profile_name) => Some(profile_name.clone()),
+            _ => None,
+        };
+        let profile_set = load_profile_set(fs, env, &profile_files, target_profile.clone()).await?;
+        let selected_profile = profile_set.selected_profile();
+
+        // As with the AWS CLI, `default` does not have to be defined.
+        if selected_profile == "default" {
+            return Ok(warnings);
+        }
+
+        if profile_set.get_profile(selected_profile).is_none() {
+            return Err(anyhow!(S3rmError::InvalidConfig(format!(
+                "The profile `{selected_profile}` is not defined in the AWS config files."
+            ))));
+        }
+
+        // A profile from AWS_PROFILE may be meant for the default files and be defined only in
+        // `~/.aws/credentials`. The custom config file would then have no effect.
+        if let (None, Some(path)) = (&target_profile, &location.aws_config_file) {
+            let config_file = EnvConfigFiles::builder()
+                .with_file(EnvConfigFileKind::Config, path)
+                .build();
+            let config_profile_set = load_profile_set(fs, env, &config_file, None).await?;
+            if config_profile_set.get_profile(selected_profile).is_none() {
+                return Err(anyhow!(S3rmError::InvalidConfig(format!(
+                    "The profile `{selected_profile}` selected by AWS_PROFILE is not defined in --aws-config-file: {}. \
+                     Specify the profile with --target-profile, or unset AWS_PROFILE.",
+                    path.display()
+                ))));
+            }
+        }
+
+        Ok(warnings)
     }
 
     async fn load_sdk_config(&self) -> SdkConfig {
@@ -96,8 +188,11 @@ impl ClientConfig {
         };
         let mut config_loader = self
             .load_config_credential(config_loader)
-            .region(self.build_region_provider())
             .retry_config(self.build_retry_config());
+
+        if let Some(region_provider) = self.build_region_provider() {
+            config_loader = config_loader.region(region_provider);
+        }
 
         // Select the profile for the whole SDK config, not only for the credentials and the
         // region. Otherwise the remaining profile settings, such as `endpoint_url` in the
@@ -106,7 +201,10 @@ impl ClientConfig {
             config_loader = config_loader.profile_name(profile_name);
         }
 
-        if let Some(profile_files) = self.sdk_config_profile_files() {
+        // The custom file locations apply with every credential, as AWS_CONFIG_FILE and
+        // AWS_SHARED_CREDENTIALS_FILE do. Without a profile, the SDK selects the profile in them
+        // as in its default files (AWS_PROFILE, otherwise `default`).
+        if let Some(profile_files) = self.build_profile_files() {
             config_loader = config_loader.profile_files(profile_files);
         }
 
@@ -144,40 +242,34 @@ impl ClientConfig {
         config_loader
     }
 
-    fn build_region_provider(&self) -> Box<dyn ProvideRegion> {
-        let mut builder = aws_config::profile::ProfileFileRegionProvider::builder();
-
-        if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
-            if let Some(profile_files) = self.build_profile_files() {
-                builder = builder.profile_files(profile_files);
-            }
-            builder = builder.profile_name(profile_name)
-        }
-
-        let provider_region = if matches!(
+    // Returns None to let the SDK config resolve the region with the default chain of the SDK
+    // (environment variables, the profile, IMDS). Unlike `or_default_provider()`, that chain reads
+    // the profile files of the SDK config, so it honors the custom file locations.
+    fn build_region_provider(&self) -> Option<Box<dyn ProvideRegion>> {
+        if matches!(
             &self.credential,
             crate::types::S3Credentials::FromEnvironment
         ) {
-            RegionProviderChain::first_try(self.region.clone().map(Region::new))
-                .or_default_provider()
-        } else {
-            RegionProviderChain::first_try(self.region.clone().map(Region::new))
-                .or_else(builder.build())
-        };
-
-        Box::new(provider_region)
-    }
-
-    // Returns the profile files the SDK config is loaded from, or None for the SDK defaults.
-    //
-    // The custom file locations apply only with a profile credential. With the other
-    // credentials the SDK reads its default locations, as it did before the profile was
-    // applied to the whole SDK config.
-    fn sdk_config_profile_files(&self) -> Option<EnvConfigFiles> {
-        match &self.credential {
-            crate::types::S3Credentials::Profile(_) => self.build_profile_files(),
-            _ => None,
+            return self
+                .region
+                .clone()
+                .map(|region| Box::new(Region::new(region)) as Box<dyn ProvideRegion>);
         }
+
+        let mut builder = aws_config::profile::ProfileFileRegionProvider::builder();
+
+        if let Some(profile_files) = self.build_profile_files() {
+            builder = builder.profile_files(profile_files);
+        }
+
+        if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
+            builder = builder.profile_name(profile_name)
+        }
+
+        Some(Box::new(
+            RegionProviderChain::first_try(self.region.clone().map(Region::new))
+                .or_else(builder.build()),
+        ))
     }
 
     // Build a single EnvConfigFiles covering BOTH the config and credentials files, so
@@ -273,6 +365,37 @@ impl ClientConfig {
         };
 
         Some(builder.build())
+    }
+}
+
+async fn load_profile_set(
+    fs: &Fs,
+    env: &Env,
+    profile_files: &EnvConfigFiles,
+    profile_name: Option<String>,
+) -> Result<aws_config::profile::ProfileSet> {
+    aws_config::profile::load(fs, env, profile_files, profile_name.map(Cow::Owned))
+        .await
+        .map_err(|e| {
+            anyhow!(S3rmError::InvalidConfig(format!(
+                "Failed to load the AWS config files: {}",
+                aws_smithy_types::error::display::DisplayErrorContext(&e)
+            )))
+        })
+}
+
+// Expands a leading `~` in the same way as the SDK does for AWS_CONFIG_FILE and
+// AWS_SHARED_CREDENTIALS_FILE.
+fn expand_home(path: &str, env: &Env) -> PathBuf {
+    let path = Path::new(path);
+    let mut components = path.components();
+    match (components.next(), home_dir(env, Os::real())) {
+        (Some(Component::Normal(first)), Some(home)) if first == "~" => {
+            let mut expanded = PathBuf::from(home);
+            expanded.extend(components);
+            expanded
+        }
+        _ => path.into(),
     }
 }
 
@@ -944,6 +1067,24 @@ mod tests {
         config
     }
 
+    /// Helper: the endpoint URL the S3 client uses: the explicit one, otherwise the one in the
+    /// `[services ...]` section of the profile.
+    fn resolve_endpoint_url(sdk_config: &SdkConfig) -> Option<String> {
+        if let Some(endpoint_url) = sdk_config.endpoint_url() {
+            return Some(endpoint_url.to_string());
+        }
+
+        let service_config_key = aws_types::service_config::ServiceConfigKey::builder()
+            .service_id("S3")
+            .env("AWS_ENDPOINT_URL")
+            .profile("endpoint_url")
+            .build()
+            .unwrap();
+        sdk_config
+            .service_config()
+            .and_then(|service_config| service_config.load_config(service_config_key))
+    }
+
     #[tokio::test]
     async fn create_client_from_profile_with_services_endpoint_url() {
         // `--target-profile` must select the profile for the whole SDK config, not only for
@@ -961,18 +1102,8 @@ mod tests {
             .load()
             .await;
 
-        let service_config_key = aws_types::service_config::ServiceConfigKey::builder()
-            .service_id("S3")
-            .env("AWS_ENDPOINT_URL")
-            .profile("endpoint_url")
-            .build()
-            .unwrap();
-        let endpoint_url = sdk_config
-            .service_config()
-            .and_then(|service_config| service_config.load_config(service_config_key));
-
         assert_eq!(
-            endpoint_url,
+            resolve_endpoint_url(&sdk_config),
             Some("https://services.endpoint.local".to_string())
         );
         assert_eq!(sdk_config.region().unwrap().to_string(), "eu-west-1");
@@ -1062,26 +1193,122 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sdk_config_profile_files_only_with_profile_credential() {
-        // The custom file locations are used by the SDK config only with a profile credential,
-        // so the addressing style must not be read from them with the other credentials.
+    fn create_client_config_without_profile(
+        credential: crate::types::S3Credentials,
+    ) -> ClientConfig {
+        let mut config = profile_client_config(
+            Some("./test_data/test_config/config_with_default_services"),
+            Some("./test_data/test_config/credentials"),
+            "unused",
+            None,
+        );
+        config.endpoint_url = None;
+        config.credential = credential;
+        config
+    }
+
+    // The environment of the host (e.g. AWS_PROFILE, AWS_REGION, AWS_ENDPOINT_URL) is kept out of
+    // this load.
+    async fn load_sdk_config_without_host_env(config: &ClientConfig) -> SdkConfig {
+        config
+            .build_sdk_config_loader()
+            .empty_test_environment()
+            .load()
+            .await
+    }
+
+    #[tokio::test]
+    async fn custom_files_used_without_profile() {
+        // Without --target-profile, --aws-config-file and --aws-shared-credentials-file must
+        // still be read, as AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE are. Otherwise the
+        // endpoint, the region and the credentials silently come from ~/.aws instead.
         init_dummy_tracing_subscriber();
 
-        let mut config = test_profile_client_config("aws");
-        assert!(config.sdk_config_profile_files().is_some());
+        let config =
+            create_client_config_without_profile(crate::types::S3Credentials::FromEnvironment);
+        let sdk_config = load_sdk_config_without_host_env(&config).await;
 
-        config.credential = crate::types::S3Credentials::FromEnvironment;
-        assert!(config.sdk_config_profile_files().is_none());
+        assert_eq!(sdk_config.region().unwrap().to_string(), "eu-central-1");
+        assert_eq!(
+            resolve_endpoint_url(&sdk_config),
+            Some("https://default.endpoint.local".to_string())
+        );
 
-        config.credential = crate::types::S3Credentials::Credentials {
-            access_keys: AccessKeys {
-                access_key: "access_key".to_string(),
-                secret_access_key: "secret_access_key".to_string(),
-                session_token: None,
-            },
-        };
-        assert!(config.sdk_config_profile_files().is_none());
+        let credentials = sdk_config
+            .credentials_provider()
+            .unwrap()
+            .provide_credentials()
+            .await
+            .unwrap();
+        assert_eq!(credentials.access_key_id(), "my_default_profile_access_key");
+        assert_eq!(
+            credentials.secret_access_key(),
+            "my_default_profile_secret_access_key"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_files_used_with_access_keys() {
+        // The region provider reads AWS_PROFILE of the process, not of the loader. Run the test
+        // again without the variable if the host sets it.
+        if std::env::var_os("AWS_PROFILE").is_some() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("storage::s3::client_builder::tests::custom_files_used_with_access_keys")
+                .env_remove("AWS_PROFILE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
+
+        // The access keys of the command line are used, and the other settings come from the
+        // custom files.
+        init_dummy_tracing_subscriber();
+
+        let config =
+            create_client_config_without_profile(crate::types::S3Credentials::Credentials {
+                access_keys: AccessKeys {
+                    access_key: "my_access_key".to_string(),
+                    secret_access_key: "my_secret_access_key".to_string(),
+                    session_token: None,
+                },
+            });
+        let sdk_config = load_sdk_config_without_host_env(&config).await;
+
+        assert_eq!(sdk_config.region().unwrap().to_string(), "eu-central-1");
+        assert_eq!(
+            resolve_endpoint_url(&sdk_config),
+            Some("https://default.endpoint.local".to_string())
+        );
+
+        let credentials = sdk_config
+            .credentials_provider()
+            .unwrap()
+            .provide_credentials()
+            .await
+            .unwrap();
+        assert_eq!(credentials.access_key_id(), "my_access_key");
+    }
+
+    #[tokio::test]
+    async fn explicit_region_and_endpoint_url_take_precedence_over_custom_files_without_profile() {
+        init_dummy_tracing_subscriber();
+
+        let mut config =
+            create_client_config_without_profile(crate::types::S3Credentials::FromEnvironment);
+        config.region = Some("my-region".to_string());
+        config.endpoint_url = Some("https://my.endpoint.local".to_string());
+        let sdk_config = load_sdk_config_without_host_env(&config).await;
+
+        assert_eq!(sdk_config.region().unwrap().to_string(), "my-region");
+        assert_eq!(
+            resolve_endpoint_url(&sdk_config),
+            Some("https://my.endpoint.local".to_string())
+        );
     }
 
     #[tokio::test]
@@ -1166,6 +1393,150 @@ mod tests {
         // Neither: the SDK defaults are used.
         let config = profile_client_config(None, None, "p", None);
         assert!(config.build_profile_files().is_none());
+    }
+
+    fn access_keys() -> crate::types::S3Credentials {
+        crate::types::S3Credentials::Credentials {
+            access_keys: AccessKeys {
+                access_key: "my_access_key".to_string(),
+                secret_access_key: "my_secret_access_key".to_string(),
+                session_token: None,
+            },
+        }
+    }
+
+    fn check_config(
+        config_file: Option<&str>,
+        credentials_file: Option<&str>,
+        credential: crate::types::S3Credentials,
+    ) -> ClientConfig {
+        let mut config = profile_client_config(config_file, credentials_file, "unused", None);
+        config.credential = credential;
+        config
+    }
+
+    #[tokio::test]
+    async fn check_profile_files_rejects_missing_custom_file_with_every_credential() {
+        let fs = Fs::from_slice(&[]);
+        let env = Env::from_slice(&[]);
+        for credential in [
+            access_keys(),
+            crate::types::S3Credentials::FromEnvironment,
+            crate::types::S3Credentials::Profile("p".to_string()),
+        ] {
+            for (config_file, credentials_file) in
+                [(Some("/missing"), None), (None, Some("/missing"))]
+            {
+                let error = check_config(config_file, credentials_file, credential.clone())
+                    .check_profile_files_with(&fs, &env)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("/missing"), "{error}");
+                assert_eq!(crate::types::error::exit_code_from_error(&error), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn check_profile_files_rejects_undefined_profile() {
+        let fs = Fs::from_slice(&[
+            (
+                "/config",
+                "[default]\nregion = r\n[profile p]\nregion = r\n",
+            ),
+            ("/credentials", "[work]\naws_access_key_id = k\n"),
+        ]);
+
+        // Defined nowhere.
+        let env = Env::from_slice(&[("AWS_PROFILE", "nonexistent")]);
+        let config = check_config(Some("/config"), None, access_keys());
+        assert!(config.check_profile_files_with(&fs, &env).await.is_err());
+
+        // AWS_PROFILE is defined only in the credentials file: the custom config file would
+        // have no effect.
+        let env = Env::from_slice(&[("AWS_PROFILE", "work")]);
+        let config = check_config(Some("/config"), Some("/credentials"), access_keys());
+        let error = config
+            .check_profile_files_with(&fs, &env)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("AWS_PROFILE"), "{error}");
+
+        // An explicit profile may be defined in either file, and overrides AWS_PROFILE.
+        let env = Env::from_slice(&[("AWS_PROFILE", "nonexistent")]);
+        for (profile, ok) in [("work", true), ("p", true), ("other", false)] {
+            let config = check_config(
+                Some("/config"),
+                Some("/credentials"),
+                crate::types::S3Credentials::Profile(profile.to_string()),
+            );
+            assert_eq!(
+                config.check_profile_files_with(&fs, &env).await.is_ok(),
+                ok,
+                "{profile}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_profile_files_accepts_valid_files() {
+        let fs = Fs::from_slice(&[
+            (
+                "/config",
+                "[default]\nregion = r\n[profile p]\nregion = r\n",
+            ),
+            ("/empty", ""),
+        ]);
+        for (file, env) in [
+            ("/config", Env::from_slice(&[])),
+            ("/config", Env::from_slice(&[("AWS_PROFILE", "p")])),
+            ("/empty", Env::from_slice(&[])),
+        ] {
+            let warnings = check_config(Some(file), None, access_keys())
+                .check_profile_files_with(&fs, &env)
+                .await
+                .unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        // Without custom files, the profile is left to the SDK.
+        let env = Env::from_slice(&[("AWS_PROFILE", "nonexistent")]);
+        let config = check_config(None, None, access_keys());
+        assert!(
+            config
+                .check_profile_files_with(&fs, &env)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_profile_files_warns_of_missing_file_in_env() {
+        let home = "/home";
+        let file = Path::new(home).join("config");
+        let fs = Fs::from_slice(&[(file.to_str().unwrap(), ""), ("/custom", "")]);
+        let config = check_config(None, None, access_keys());
+
+        for name in ["AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE"] {
+            let env = Env::from_slice(&[("HOME", home), (name, "~/missing")]);
+            let warnings = config.check_profile_files_with(&fs, &env).await.unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains(name), "{warnings:?}");
+
+            // `~` is expanded as the SDK does.
+            let env = Env::from_slice(&[("HOME", home), (name, "~/config")]);
+            let warnings = config.check_profile_files_with(&fs, &env).await.unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+
+        // The variable is not read if the option is specified.
+        let env = Env::from_slice(&[("AWS_CONFIG_FILE", "/missing")]);
+        let warnings = check_config(Some("/custom"), None, access_keys())
+            .check_profile_files_with(&fs, &env)
+            .await
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

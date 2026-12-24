@@ -12,9 +12,11 @@
 //! Covers `src/bin/s3rm/main.rs` (`is_ctrl_c_received` → exit
 //! `SIGINT_EXIT_CODE`) and `src/bin/s3rm/ctrl_c_handler/mod.rs`.
 
+mod cli_common;
+
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -287,7 +289,7 @@ fn spawn_s3rm(endpoint: &str, extra_args: &[&str]) -> Child {
     args.extend_from_slice(extra_args);
     args.push("s3://fake-sigint-bucket/");
 
-    Command::new(env!("CARGO_BIN_EXE_s3rm"))
+    cli_common::s3rm_command()
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

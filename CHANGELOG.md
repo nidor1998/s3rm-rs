@@ -5,29 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Changed
-
-- [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
-  AWS Configuration, Performance, Tracing/Logging, Retry Options and Timeout Options (except `--batch-size`, which has
-  not been read since v1.9.0, and `--aws-config-file` / `--aws-shared-credentials-file`). A variable set for an
-  unrelated purpose could silently change what s3rm deletes, or run a Lua script. Set the other options on the command
-  line instead.
-    - s3rm now exits with an error (exit code `2`) if a variable that is no longer read is set, whatever its value is,
-      even if the option is also specified on the command line. Ignoring it could make s3rm delete more objects than
-      before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the variables to unset and the
-      corresponding options.
-    - This includes `DRY_RUN`, `FORCE`, `BATCH_SIZE` and `IF_MATCH`, which have not been read since v1.9.0 and were
-      ignored in that version. These names are generic, so unset them for s3rm if they are set for another purpose
-      (e.g. `env -u FORCE s3rm ...`).
-    - The options in the following sections are no longer read from environment variables: General, Filtering, Lua
-      scripting support, Advanced and Dangerous.
-    - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected.
-    - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
-      `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
-      missing file is ignored, but s3rm logs a warning. Before, with `--target-profile`, s3rm read the path as is and
-      failed if the file did not exist.
+## [1.10.0] - 2026-12-25
 
 ### Fixed
 
@@ -38,7 +16,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile in `AWS_PROFILE` (otherwise `default`) is used. If you pass these options without a profile, check the
   `default` profile of the custom files before updating. A specified file that does not exist is now an error without
   a profile as well. If `AWS_PROFILE` names a profile that `--aws-config-file` does not define, s3rm exits with an
-  error, because the file would have no effect.
+  error, because the file would have no effect
+
+### Changed
+
+- [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
+  AWS Configuration, Performance, Tracing/Logging, Retry Options and Timeout Options (except `--batch-size`, which has
+  not been read since v1.9.0, and `--aws-config-file` / `--aws-shared-credentials-file`). A variable set for an
+  unrelated purpose could silently change what s3rm deletes, or run a Lua script. Set the other options on the command
+  line instead
+  - s3rm now exits with an error (exit code `2`) if a variable that is no longer read is set, whatever its value is,
+    even if the option is also specified on the command line. Ignoring it could make s3rm delete more objects than
+    before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the variables to unset and the
+    corresponding options
+  - This includes `DRY_RUN`, `FORCE`, `BATCH_SIZE` and `IF_MATCH`, which have not been read since v1.9.0 and were
+    ignored in that version. These names are generic, so unset them for s3rm if they are set for another purpose
+    (e.g. `env -u FORCE s3rm ...`)
+  - The options in the following sections are no longer read from environment variables: General, Filtering, Lua
+    scripting support, Advanced and Dangerous
+  - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected
+  - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
+    `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
+    missing file is ignored, but s3rm logs a warning. Before, with `--target-profile`, s3rm read the path as is and
+    failed if the file did not exist
+- aws-sdk-s3 `v1.166.0` (unchanged)
+- Updated other dependencies
 
 ## [1.9.0] - 2026-12-21
 

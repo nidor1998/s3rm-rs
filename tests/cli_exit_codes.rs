@@ -7,17 +7,15 @@
 //! `cargo test` runs and cover the `run()` / `load_config_exit_if_err()` exit
 //! branches that unit tests cannot reach (those call `std::process::exit`).
 
-use std::process::{Command, Stdio};
+mod cli_common;
 
-/// Path to the compiled `s3rm` binary, provided by Cargo for integration tests.
-fn s3rm_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_s3rm")
-}
+use cli_common::s3rm_command;
+use std::process::{Command, Stdio};
 
 /// Base command with stdin/stdout/stderr detached from any TTY so the safety
 /// check treats the environment as non-interactive.
 fn base_command() -> Command {
-    let mut cmd = Command::new(s3rm_bin());
+    let mut cmd = s3rm_command();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -122,7 +120,7 @@ fn query_or_fragment_in_prefix_is_accepted_as_target() {
 /// The help text of every size option says that a lowercase `b` means bits.
 #[test]
 fn help_documents_case_sensitive_size_suffixes() {
-    let output = Command::new(s3rm_bin())
+    let output = s3rm_command()
         .arg("--help")
         .stdin(Stdio::null())
         .output()
@@ -205,7 +203,7 @@ fn dry_run_unreachable_endpoint_exits_nonzero_without_panic() {
 #[test]
 fn missing_custom_config_file_exits_with_config_error() {
     for option in ["--aws-config-file", "--aws-shared-credentials-file"] {
-        let output = Command::new(s3rm_bin())
+        let output = s3rm_command()
             .stdin(Stdio::null())
             .args([
                 option,
@@ -249,7 +247,7 @@ fn undefined_aws_profile_with_custom_config_file_exits_with_config_error() {
 #[test]
 fn missing_file_in_aws_config_file_variable_is_reported() {
     // Stops at the confirmation check, after the config files are checked.
-    let output = Command::new(s3rm_bin())
+    let output = s3rm_command()
         .stdin(Stdio::null())
         .env_remove("RUST_LOG")
         .env("AWS_CONFIG_FILE", "./test_data/test_config/nonexistent")
@@ -316,7 +314,7 @@ fn env_vars_removed_in_v1_9_0_exit_with_config_error() {
 
 #[test]
 fn auto_complete_shell_ignores_removed_env_vars() {
-    let output = Command::new(s3rm_bin())
+    let output = s3rm_command()
         .env("MAX_DELETE", "10")
         .args(["--auto-complete-shell", "bash"])
         .output()

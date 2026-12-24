@@ -1249,6 +1249,22 @@ mod tests {
 
     #[tokio::test]
     async fn custom_files_used_with_access_keys() {
+        // The region provider reads AWS_PROFILE of the process, not of the loader. Run the test
+        // again without the variable if the host sets it.
+        if std::env::var_os("AWS_PROFILE").is_some() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("storage::s3::client_builder::tests::custom_files_used_with_access_keys")
+                .env_remove("AWS_PROFILE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stdout}{stderr}");
+            assert!(stdout.contains("1 passed"), "{stdout}{stderr}");
+            return;
+        }
+
         // The access keys of the command line are used, and the other settings come from the
         // custom files.
         init_dummy_tracing_subscriber();

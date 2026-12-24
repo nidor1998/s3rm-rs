@@ -337,3 +337,43 @@ fn aws_max_attempts_is_read_from_env() {
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(stderr.contains("--aws-max-attempts"), "stderr: {stderr}");
 }
+
+/// Supported variables and those of the AWS SDK are accepted together, and s3rm uses them.
+#[test]
+fn supported_and_aws_sdk_env_vars_are_accepted() {
+    let output = s3rm_command()
+        .stdin(Stdio::null())
+        .env_remove("RUST_LOG")
+        .env("TARGET_ACCESS_KEY", "dummy")
+        .env("TARGET_SECRET_ACCESS_KEY", "dummy")
+        .env("TARGET_REGION", "us-east-1")
+        .env("TARGET_ENDPOINT_URL", "https://anything.invalid")
+        .env("WORKER_SIZE", "4")
+        .env("JSON_TRACING", "true")
+        .env("AWS_MAX_ATTEMPTS", "1")
+        .env("READ_TIMEOUT_MILLISECONDS", "1000")
+        // Read by the AWS SDK.
+        .env("AWS_CONFIG_FILE", "./test_data/test_config/config")
+        .env(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "./test_data/test_config/credentials",
+        )
+        .args(["--dry-run", "s3://test-bucket/"])
+        .output()
+        .expect("failed to spawn s3rm");
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The configuration is accepted, and listing fails because the endpoint is unreachable.
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(!logs.contains("no longer supported"), "{logs}");
+    // JSON_TRACING is used.
+    assert!(
+        logs.lines()
+            .any(|line| line.starts_with('{') && line.contains("ListObjectsV2")),
+        "{logs}"
+    );
+}

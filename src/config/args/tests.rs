@@ -2103,3 +2103,50 @@ fn config_from_express_onezone_access_point_arn_target() {
         ERROR_MESSAGE_INVALID_TARGET
     );
 }
+
+// Renaming one of these variables would silently ignore the setting of the user.
+#[test]
+fn names_of_env_vars_are_unchanged() {
+    use clap::CommandFactory;
+
+    const ENV_VARS: [&str; 28] = [
+        "ALLOW_PARALLEL_LISTINGS_IN_EXPRESS_ONE_ZONE",
+        "AWS_MAX_ATTEMPTS",
+        "AWS_SDK_TRACING",
+        "CONNECT_TIMEOUT_MILLISECONDS",
+        "DISABLE_COLOR_TRACING",
+        "DISABLE_STALLED_STREAM_PROTECTION",
+        "FORCE_RETRY_COUNT",
+        "FORCE_RETRY_INTERVAL_MILLISECONDS",
+        "INITIAL_BACKOFF_MILLISECONDS",
+        "JSON_TRACING",
+        "MAX_PARALLEL_LISTINGS",
+        "MAX_PARALLEL_LISTING_MAX_DEPTH",
+        "OBJECT_LISTING_QUEUE_SIZE",
+        "OPERATION_ATTEMPT_TIMEOUT_MILLISECONDS",
+        "OPERATION_TIMEOUT_MILLISECONDS",
+        "RATE_LIMIT_OBJECTS",
+        "READ_TIMEOUT_MILLISECONDS",
+        "SPAN_EVENTS_TRACING",
+        "TARGET_ACCELERATE",
+        "TARGET_ACCESS_KEY",
+        "TARGET_ENDPOINT_URL",
+        "TARGET_FORCE_PATH_STYLE",
+        "TARGET_PROFILE",
+        "TARGET_REGION",
+        "TARGET_REQUEST_PAYER",
+        "TARGET_SECRET_ACCESS_KEY",
+        "TARGET_SESSION_TOKEN",
+        "WORKER_SIZE",
+    ];
+
+    let command = CLIArgs::command();
+    let mut env_vars: Vec<&str> = command
+        .get_arguments()
+        .filter_map(|arg| arg.get_env())
+        .map(|name| name.to_str().unwrap())
+        .collect();
+    env_vars.sort_unstable();
+
+    assert_eq!(env_vars, ENV_VARS);
+}

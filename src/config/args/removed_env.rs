@@ -132,4 +132,31 @@ mod tests {
             assert!(arg.get_env().is_none(), "{option} is read from {name}");
         }
     }
+
+    // A variable that is no longer read must be rejected, not ignored.
+    #[test]
+    fn options_not_read_from_env_are_in_removed_env_vars() {
+        // Never read from the environment, or still read by the AWS SDK. Add a new option that is
+        // not read from the environment here.
+        const EXCEPTIONS: [&str; 4] = [
+            "verbose",
+            "quiet",
+            "aws-config-file",
+            "aws-shared-credentials-file",
+        ];
+
+        for arg in CLIArgs::command().get_arguments() {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            if arg.get_env().is_some() || EXCEPTIONS.contains(&long) {
+                continue;
+            }
+            let env_name = long.to_ascii_uppercase().replace('-', "_");
+            assert!(
+                REMOVED_ENV_VARS.contains(&env_name.as_str()),
+                "{env_name} is ignored without an error"
+            );
+        }
+    }
 }

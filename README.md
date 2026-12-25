@@ -1286,144 +1286,154 @@ The codebase was built through spec-driven development: 45 tasks executed sequen
 <details>
 <summary>Click to expand the full AI assessment</summary>
 
-> Assessment date: December 23, 2026
+> Assessment date: December 25, 2026
 >
-> Assessed version: s3rm-rs v1.9.0 (commit `1b7471b`; only `README.md` differs from the `v1.9.0` tag). After that commit, notes about the encoding in defect 1 were added to this README and to `--help`, and six incorrect statements in this README that the assessment had found were corrected; the program's behavior is unchanged
+> Assessed version: s3rm-rs v1.10.0 (commit `c4a482a`; only `README.md` differs from the `v1.10.0` tag)
 >
-> Assessor: Claude Opus 5.6 (model ID `claude-opus-5-6`), Anthropic. s3rm was written by AI, and this assessment was also made by AI. It is not a human audit or a certification.
+> Assessor: Claude Opus 5.6 (Anthropic), an AI model. s3rm was also written by AI. This is not an audit by a human or by an independent organization
 >
-> Scope: every Rust file under `src/`, `tests/` and `examples/`, plus `build.rs`, `Cargo.toml`, `deny.toml` and the CI workflow (about 53,000 lines of Rust). No file was skipped or sampled. This text was written from scratch for this version.
+> Scope: all Rust source code, test code, build settings and release workflows in this repository. The source code of third-party libraries was not audited as a whole
 >
-> How the code was read: the assessor read all non-test code directly. The test code was divided among six further AI instances, which together read all of it and reported what the tests assert. One more AI instance reviewed the non-test code independently, without being told the assessor's findings. The defects listed below were checked against the code by the assessor.
+> How the code was read: the assessor read all non-test code directly. The test code was read in full by seven further AI instances, which reported what the tests assert; the assessor relied on those reports and checked only some of their statements. One more AI instance reviewed the non-test code separately and reported its own findings. Findings marked "reproduced" were reproduced by the assessor
 >
-> A further AI instance then reassessed the whole of the non-test code without having seen this text, and checked its statements. Errors that it found, once confirmed by the assessor, were corrected.
->
-> What was run: `cargo fmt --check`, `cargo clippy` (also for the E2E code), `cargo test --all-features` and `cargo deny check`, all without failures or warnings from clippy. The assessor also ran the s3rm program against a simulated S3 server on the local machine. **The E2E tests were not run by the assessor**, because they delete objects in a real AWS account; the maintainer runs them. Coverage figures come from the maintainer's `lcov.info` (December 21, 2026, unit and E2E tests combined).
+> What was run: the unit, command-line and documentation tests, `cargo fmt`, `cargo clippy`, `cargo deny`, and the program itself against a simulated S3 server on the same computer (macOS, Apple silicon). **The assessor did not run anything against real Amazon S3.** The end-to-end (E2E) tests that use real AWS were not run by the assessor. Their coverage is included in `lcov.info`, which was supplied with the repository
 
-**The question:** does s3rm delete what the operator selected, and nothing else, and does it report truthfully what it did?
+**The question:** s3rm deletes data, and the deletion often cannot be undone. Does it delete exactly what it was told to delete, and nothing else?
 
 #### Summary of the answer
 
-- In the command-line tool, no path was found that deletes an object S3 did not list under the given target, or an object that a filter, as implemented, rejected.
-- Two defects directly cause objects to be deleted that a user would reasonably believe are protected. One affects the metadata and tag filters (defect 1). The other affects only programmers who use s3rm as a Rust library (defect 2).
-- `--dry-run` shows the effect of both before anything is deleted, provided that its output is not suppressed (defect 8).
-- Two further defects can do so under narrower conditions (defects 3 and 4).
+- In 144 test runs against the simulated server, the set of deleted objects was exactly the expected set every time.
+- No case was found in which the command-line program deleted an object that its listing and filters, as implemented, had not selected.
+- Cases were found in which the filters or the connection settings, as implemented, do **not** mean what a user may expect. In some of them, objects the user meant to protect are deleted, or the program works on a different storage service, without a warning. They are listed under "Defects and weaknesses found".
+- `--dry-run` sent no delete request in any run. It is the main way to notice most of these cases before data is lost.
 
 #### What protects against operator mistakes
 
-1. **Confirmation prompt** (`src/safety/mod.rs`). Without `--force` or `--dry-run`, only the answer `yes` starts the deletion; surrounding spaces are ignored. Any other answer cancels. If there is no terminal to ask on, or JSON logging is on, the run is refused with exit code 2.
-2. **Dry-run** (`src/deleter/mod.rs`). In a dry-run, the code that sends delete requests is bypassed. All other steps are the same as in a real run, so the preview reflects the real selection. `--dry-run` and `--force` cannot be combined on the command line.
-3. **`--max-delete`**. Every object is counted before it is queued for deletion, using one counter shared by all workers, so the limit is not exceeded. Fewer objects than the limit may be deleted.
-4. **`--if-match`**. S3 is asked to delete an object only if its ETag (a fingerprint of its content) has not changed since it was listed.
-5. **Rejected combinations**. Contradictory options, such as `--if-match` with `--delete-all-versions`, stop the run before anything is deleted.
+Confirmed by reading the code; items marked (run) were also confirmed by running the program.
+
+- Without `--force`, the program asks for confirmation. Only the exact word `yes` is accepted; spaces around it are ignored. `y`, `YES` and an empty answer deleted nothing (run).
+- If no terminal is available to ask on, the program refuses to start and exits with code 2, unless `--force` or `--dry-run` is given (run).
+- `--dry-run` goes through listing and filtering but skips the one place in the code that calls the delete function (run).
+- `--max-delete N` is an upper limit. More than N objects were never deleted (run). Fewer can be; see item 7 below.
+- Environment variables no longer set options that decide what is deleted. If one that was supported earlier is still set, such as `DELETE_ALL_VERSIONS` or `FORCE`, the program exits with code 2 and names it (run). Connection settings, such as the endpoint and the profile, can still come from environment variables.
 
 #### What the code does to delete only what was selected
 
-- **Listing.** If S3 says that more results exist but gives no way to fetch them, or repeats the same page marker, s3rm stops with an error instead of continuing with an incomplete list.
-- **Filters.** An object must pass every active filter. If a value cannot be evaluated (a failing key pattern, an unusable date, a negative size), the object is kept. For content-type, metadata and tag patterns, such a failure stops the run.
-- **Versions.** `--keep-latest-only` deletes a version only if S3 explicitly says that it is not the latest. If that information is missing, the version is kept.
-- **Lua filters.** Only the value `true` leads to deletion. A missing return value keeps the object. Any other type, a script error, or a detected timeout stops the run.
-- **Batch responses.** Results are matched only to objects that were requested. An object whose result is missing or contradictory is reported as failed, not as deleted. A response cannot cause the deletion of an object that was not requested (`src/deleter/batch.rs`).
-- **Failures.** Errors and crashes in any stage stop the run and are recorded before the result is reported. Exit codes: 0 success or declined at the prompt, 1 error, 2 invalid arguments or configuration, 3 completed with warnings or partial failure, 101 internal crash, 130 Ctrl+C.
+- **Listing:** if a listing request fails, or S3 returns an incomplete page without saying how to continue, the run ends with an error instead of treating the list as complete.
+- **Uncertain values:** if the key pattern, size or time check cannot be evaluated, the object is kept. If reading an object's metadata, content type or tags fails for any reason other than "not found", the run stops.
+- **Lua filters:** only the value `true` selects an object. `nil` keeps it, and any other non-boolean value stops the run.
+- **Batch results:** S3's answer to a batch deletion is compared with the objects that were requested. Objects missing from the answer are not counted as deleted.
+- **Changed objects:** with `--if-match`, S3 is asked to delete an object only if it is unchanged since it was listed. In a run where 50 of 500 objects changed after listing, those 50 were kept and reported as failures. Without `--if-match`, they were deleted.
+- **Internal crashes:** a crash in one part of the program is recorded and the run does not report success.
 
 #### Test against a simulated S3 server
 
-The assessor ran the program in 29 scenarios and compared the delete requests received by the server with a separately written calculation of what should be deleted. The buckets contained 50 to 1,500 randomly named keys, including spaces, `+`, `%`, `&`, `<`, Japanese characters and consecutive slashes; the versioned buckets contained up to about 1,290 versions.
+The assessor wrote a small server that imitates the S3 operations s3rm uses, and a separate calculation of what each run should delete. The release build of the program was run with 36 scenarios, each with 4 different sets of random data (144 runs, 300 to 1,580 objects or versions per run). Object names included spaces, `%`, `+`, `&`, `<`, quotes, tabs, line breaks, Japanese characters, empty path parts and `../`.
 
-| Result | Scenarios |
+| Area | Scenarios | Runs in which the deleted set was exactly as expected |
+|---|---|---|
+| Whole bucket: parallel and sequential listing, small pages, single and batch requests | 4 | 16 of 16 |
+| Prefixes, including special characters | 9 | 36 of 36 |
+| Filters: name, size, time, content type, metadata, tags, Lua, and a combination | 14 | 56 of 56 |
+| Versions: default mode, all versions, suspended versioning, `--keep-latest-only`, `--filter-delete-marker-only`, size filter | 6 | 24 of 24 |
+| `--if-match` with unchanged objects, `--dry-run`, refusal without a terminal | 3 | 12 of 12 |
+
+Further runs caused failures on purpose:
+
+| Situation | Result |
 |---|---|
-| Deleted exactly the expected objects | 24 |
-| Stayed within `--max-delete 100` (100 and 59 objects deleted) | 2 |
-| Stopped with an error and deleted nothing after a simulated listing failure | 1 |
-| Deleted objects that the user meant to exclude (defect 1) | 2 |
+| S3 refuses 100 of 1,000 objects | 900 deleted, 100 reported as errors, exit code 3 |
+| 100 of 1,000 objects fail with a temporary error in a batch | All 1,000 deleted after retrying one by one, exit code 0 |
+| 2 of every 3 requests are rejected as too frequent | All 1,000 deleted, exit code 0 |
+| Listing is refused partway through 5,000 objects (20 runs) | Exit code 1 every time; some objects had already been deleted every time |
+| S3 refuses every batch request | Nothing deleted, exit code 1; the summary shows 0 deleted and 0 errors |
+| S3 deletes the objects but answers with an error | Exit code 1; the summary shows 0 deleted although 200 had been deleted |
+| Ctrl+C during deletion (2 runs) | Stopped within about 1 second, exit code 130; the number logged as deleted matched the server |
 
-The 24 scenarios covered prefixes, parallel and sequential listing, key, size, time, tag, metadata, content-type and Lua filters, all-versions, keep-latest-only and delete-marker-only modes, dry-run, refusal without a terminal, denied deletions and `--if-match`. A simulated server is not Amazon S3: this shows how s3rm behaves given these responses, not how S3 behaves.
+A simulated server is not Amazon S3. These results show how the program behaves when the server behaves as the assessor understands S3 to behave.
 
 #### What the existing tests establish
 
-| Measure | Result |
+| Measure | Value |
 |---|---|
-| Unit, property and CLI tests (run by the assessor) | 1,163 passed, 0 failed |
-| Documentation tests (run by the assessor) | 15 passed, 0 failed |
-| E2E tests against real S3 (read, not run, by the assessor) | 144 |
-| Coverage, all measured code | 98.93% of lines (16,880 of 17,063), 98.47% of functions (1,870 of 1,899) |
-| Coverage, non-test code only (calculated by the assessor) | 98.6% of lines (3,781 of 3,834) |
+| Tests run by the assessor | 1,183 passed, 0 failed (1,116 library, 43 program, 24 command-line), plus 15 documentation tests; the full set was run three times with the same result |
+| `cargo fmt`, `cargo clippy --all-features`, `cargo deny check` | No errors; no known security advisories reported in dependencies |
+| E2E tests against real AWS | 144 exist; not run by the assessor, and not run by the automated checks on GitHub |
+| Coverage in `lcov.info` (unit and E2E combined) | 98.87% of lines, 98.46% of functions |
+| The same, counting only non-test code (assessor's calculation) | 98.67% of lines (3,926 of 3,979) |
 
-Coverage says that a line was executed, not that its result was checked. Reading the tests gave these results:
+Coverage shows which lines were executed. It does not show that the results were checked. According to the reading of the test code:
 
-- **Strongest areas:** matching of batch results to objects, filter boundaries, dry-run sending no delete request, version IDs and ETags being passed on, and shutdown after cancellation.
-- **E2E tests:** by the assessor's classification, 82 of the 144 tests list the bucket again and check that objects which should remain are still there. The largest bucket contains 5,000 objects.
-- **The number of tests overstates the verification.** For example, 80 of the 138 test functions in `src/pipeline.rs` exercise only the test helpers. Some tests have names that promise more than they check, and at least one property test discards its own result (`src/property_tests/filter_properties.rs`).
-- **Not tested against real S3:** more than 5,000 objects, retries after real throttling or network faults, Ctrl+C during a deletion, the confirmation prompt in a real terminal, a real deletion through the command-line program (the E2E tests call the library for this), Object Lock, MFA delete, and S3-compatible services.
+- **Strong:** the tests of the deletion component check exact names, versions and ETags, malformed answers from S3, cancellation and dry-run.
+- **Weak:** some tests exercise only stand-in objects defined in the tests, not the real code. This applies to 80 of the 138 tests in `pipeline.rs`. One property test (`test_lister_emits_exactly_storage_objects`) discards its result, so its checks on the listed objects cannot fail.
+- **E2E:** 82 of the 144 tests list the bucket again and check which objects survived. Five filter tests that also use a prefix would still pass if the filter selected the opposite objects; the versions without a prefix would detect this. The largest test bucket has 5,000 objects.
+- **Not covered by the E2E tests:** S3 throttling, Ctrl+C, the confirmation prompt, Object Lock, MFA delete, S3-compatible services other than AWS, and `--if-match` with an object changed during a batch deletion.
 
-#### Defects found
+#### Defects and weaknesses found
 
-"Reproduced" means that the assessor observed the behavior by running this version.
+**Can delete objects that the user meant to keep, or act on the wrong storage**
 
-**Defects that can delete more than intended**
+1. **Lua filter ignored when s3rm is used as a Rust library (reproduced).** The library documentation says to set `config.filter_callback_lua_script`. When it is set directly, the script is never loaded, and there is no error. With a filter that keeps everything, all 300 objects were deleted. The command-line option `--filter-callback-lua-script` is not affected.
+2. **Metadata and tag filters compare encoded text (reproduced).** A space, `/` and many other characters are converted to codes such as `%20` before the comparison. `--filter-exclude-tag-regex 'path=a/b'` therefore protected nothing: all 50 objects with that tag were deleted without a warning. `path=a%2Fb` protected them. This is documented in this README and in `--help`, but the program does not warn when it happens.
+3. **Exclude filters on metadata do not protect objects without metadata (reproduced).** The pattern `^(?!.*retain=false)` is meant to protect everything except objects marked `retain=false`. An object with no metadata was deleted. The same pattern used on tags protected an object with no tags. This difference is not documented.
+4. **A wrong profile can silently change the destination (reproduced).** If the custom endpoint is defined in a profile, and `AWS_PROFILE` contains a name that does not exist, the profile is ignored without a message. The same happens when `--aws-config-file` has no `default` profile and none is selected, or when the profile chosen with `--target-profile` exists only in the credentials file. The program then uses its other settings, which by default means Amazon S3. Harm requires that the credentials in use are valid there and that a bucket with the same name exists. When custom files are given, a missing file, or an `AWS_PROFILE` missing from the custom config file, does produce an error.
+5. **`--if-match` is not applied when the server gives no ETag (reproduced).** The object is deleted without the check and without a warning. Amazon S3 normally returns ETags; this concerns other services.
 
-1. **Metadata and tag filters compare against encoded text, and s3rm gives no warning when this changes the result. Reproduced.** Before comparison, spaces and characters such as `/`, `:`, `@` and `+` are replaced by codes (a space becomes `%20`, `/` becomes `%2F`). v1.9.0 did not document this; it is now described under [Percent-encoding in metadata and tag filters](#percent-encoding-in-metadata-and-tag-filters).
-   - *Exclude filters:* with `--filter-exclude-tag-regex 'path=a/b'`, objects tagged `path=a/b` were **deleted**, with exit code 0. `path=a%2Fb` protected them. The same happened with `--filter-exclude-metadata-regex 'note=do not delete'`.
-   - *Include filters* usually select too little, but can also select too much. With the negative pattern `--filter-include-tag-regex '^(?!.*path=a/b)'`, objects tagged `path=a/b` were **deleted**. With `'^name=.*[0-9]'`, objects tagged `name=data ops` were **deleted**, because the code `%20` contains digits.
-   - *Non-English letters in metadata:* according to the AWS documentation, S3 returns them in a different encoded form, so patterns containing them may not match. This was not tested.
-2. **Library only: a Lua filter set in the documented way is ignored. Reproduced.** The library documentation shows `config.filter_callback_lua_script = Some(...)`, but the pipeline never reads this field. A script that should have kept every object had no effect: 300 of 300 objects were deleted and no error was reported. The command-line option `--filter-callback-lua-script` works. In the library, `build_config_from_args` or `filter_manager.register_callback` must be used.
-3. **`--aws-config-file` and `--aws-shared-credentials-file` are ignored without `--target-profile`, with no warning. Reproduced.** The run then uses the default AWS settings, which may belong to another account or endpoint.
-4. **`--if-match` gives no protection for an object listed without an ETag.** It is deleted unconditionally, without a warning (reproduced). This matters for S3-compatible services that omit ETags.
+**The information shown is incomplete or misleading**
 
-**Defects that mislead the user**
+6. **Confirmation prompt (reproduced).** It shows the bucket and prefix, but not the endpoint, the profile, the filters or `--delete-all-versions`. It says that objects cannot be recovered "if versioning is not enabled". With `--delete-all-versions`, objects cannot be recovered even if versioning is enabled.
+7. **`--max-delete N` can stop early (reproduced).** With a limit of 100, 19 of 40 runs deleted fewer than 100, and the lowest was 11. Exit code 3 was returned every time. Dry-run does not predict the number. The error count also includes objects that were never attempted.
+8. **Dry-run is not always labelled (reproduced).** The last line on a terminal says "deleted 30 objects" without "dry-run". With `--quiet` it is the only line shown. With `--quiet` or `RUST_LOG=error`, the list of objects is not shown; this part is documented.
+9. **Totals can be too low after a failed request (reproduced).** See the two rows with 0 deleted in the table above. The exit code still reports failure.
+10. **Name filter that cannot be evaluated (reproduced).** The object is kept and a warning is logged, but the exit code is 0, even with `--warn-as-error`.
 
-5. **The prompt does not mention `--delete-all-versions` or active filters.** It says that deleted objects cannot be recovered "if versioning is not enabled". With `--delete-all-versions`, they cannot be recovered from a versioned bucket either.
-6. **A failing key pattern skips the object, but the run still ends with exit code 0, even with `--warn-as-error`. Reproduced.** Only a log message shows it. No object is wrongly deleted.
-7. **Counts can be inaccurate after a failure.** If a whole batch request fails, its objects are counted neither as deleted nor as failed, although S3 may have carried out the request. The exit code is 1. When `--max-delete` is reached, the summary shows errors although no deletion failed.
-8. **The dry-run list can be suppressed without notice. Reproduced.** With `--dry-run -q`, or if the environment variable `RUST_LOG` is set to `error`, the objects are not listed and the exit code is 0.
+**Robustness**
 
-**Minor defects**
+11. **Different exit code in the Linux musl downloads.** They are built with a setting that ends the process immediately on an internal crash. A build with the same setting on macOS ended with signal 6 (shown by shells as 134), not the documented 101 (reproduced on macOS; the musl files themselves were not tested).
+12. **Internal crashes on unusual input (reproduced).** A listing entry without a size causes a crash (exit code 101), as can an access key with non-ASCII characters combined with `-vvv`. Amazon S3 always sends the size; other services might not. In the first case, the one object listed had already been deleted.
+13. **Lua limits can be bypassed (reproduced).** A script that catches errors with `pcall` can ignore the time limit. In the default mode, `dofile` can still run other Lua files on the computer, although a comment in the source code says file access is prevented. Run only scripts you trust.
+14. **Library: `worker_size = 0` or an already cancelled run deletes nothing and reports no error (reproduced).** The command line does not accept 0 workers.
 
-9. The Lua timeout can be bypassed by a script that catches errors in a loop; the run then hangs until it is interrupted (reproduced). Objects accepted before that may already have been deleted. The default Lua sandbox has no `os` or `io` library, but `dofile` can still load Lua files from disk (reproduced). Lua scripts should come only from trusted sources.
-10. In the library, `worker_size = 0` deletes nothing and reports no error (reproduced); the command line rejects this value. A run that the calling program cancels reports neither an error nor a warning, so the caller must check for cancellation itself.
-11. With `-vvv`, an access key containing non-English characters crashes the program before anything is deleted (reproduced). Real AWS access keys do not contain such characters.
+#### Behavior by design that can surprise
 
-#### Behavior that is by design but can surprise
-
-- **A target is a text prefix, not a folder.** `s3://bucket/logs` also selects `logs2/file` and `logs-old/file`. `s3://bucket/logs/` does not.
-- **Most options can be set by environment variables**, including `DELETE_ALL_VERSIONS`. If that variable is set, versions are permanently deleted without the option being visible on the command line (reproduced).
-- **Removing a delete marker can make a deleted object visible again.** This can happen with `--filter-delete-marker-only`, and also with `--delete-all-versions` combined with `--filter-mtime-after` or a Lua filter, if the marker is selected but an older version is not.
-- **Deleting only the newest version makes an older one current.** With `--delete-all-versions`, a size, time or Lua filter can select the newest version of an object but not an older one. The older content then becomes the current content.
-- **`--keep-latest-only` and deleted objects:** if the latest version is a delete marker, all real versions are deleted.
-- **Changes during the run:** without `--if-match`, an object overwritten after it was listed can still be deleted.
-- **Interruptions:** requests already sent when Ctrl+C is pressed may still be carried out by S3. If listing fails partway, objects already listed may already have been deleted.
+- A prefix is text, not a folder. `s3://bucket/logs` also matches `logs-old/file`. Write `logs/` to mean the folder.
+- `--delete-all-versions` removes versions permanently. If versioning was never enabled on the bucket, the program performs a normal deletion without a message, which is also permanent.
+- With `--keep-latest-only`, if the latest entry is a delete marker (the object was already deleted), all versions holding data are removed and only the marker is kept.
+- Removing a delete marker makes the older object visible again. Permanently deleting the newest version makes the previous version the current one.
+- In size filters, a lowercase `b` means bits: `100mb` is 12.5 million bytes, not 100 million. This is documented.
+- Objects are deleted while listing continues. If the run fails or is interrupted, what was already deleted stays deleted.
+- An object overwritten after it was listed is still deleted, unless `--if-match` is used.
+- Declining the prompt gives exit code 0, so a script cannot distinguish it from a completed run by the exit code.
 
 #### Conclusion: can s3rm be relied on?
 
-**For people who are not software engineers:** a deletion tool is reliable if it removes what you asked for, leaves everything else alone, and tells you when something went wrong.
+**For people who are not software engineers:** s3rm is like a machine that destroys documents according to written instructions. In every comparison made here, it destroyed exactly the documents the instructions selected. When it failed, it normally said so. The main danger found is different: in a few situations, the instructions do not mean what the person writing them thinks, and the machine does not say so. Destroyed documents often cannot be brought back.
 
-**Yes, with conditions.** On Amazon S3, using the command-line program, the evidence supports relying on s3rm if you preview each new command with `--dry-run` and read the result before the real run. The code that selects and deletes objects was read completely, and no case was found in which it deletes something outside the bucket and prefix you gave. (Defect 3 concerns which AWS account or service is contacted.) In the simulated runs, it deleted only objects that should have been deleted, except in one kind of case: filters on tags or metadata (labels attached to an object) whose values contain spaces or special characters. There it deleted objects that the user wanted to keep, and gave no warning. The preview lists those objects, so it reveals the problem in time.
+**For the command-line program, the answer is: yes, for ordinary use and with precautions; not without them.**
 
-**It should not be relied on without further checks in these cases:**
+- **Deleting everything under a prefix, or selecting by name, size or time:** no wrong deletion was found. It can be relied on if the dry-run result is checked first.
+- **Protecting objects with metadata or tag filters:** do not rely on the filter alone. Check in a dry-run that the objects to be protected are absent from the list (items 2 and 3).
+- **Storage services other than Amazon S3:** give the address with `--target-endpoint-url` instead of relying on a profile, and test with unimportant data first (items 4, 5 and 12).
+- **Using s3rm as a Rust library with a Lua filter:** do not set the script path directly on `Config` in this version (item 1).
+- **Data that cannot be replaced:** do not rely on s3rm, or on any deletion tool, as the only protection. Keep a separate backup.
 
-- to select or protect objects by tag or metadata filters, unless the preview confirms the result;
-- in a Rust program that sets the Lua filter through the configuration field (defect 2);
-- on S3-compatible services other than Amazon S3, which the tests do not cover;
-- as the only safeguard for data that cannot be replaced. No deletion tool can undo a permanent deletion.
+Before each important deletion:
 
-**Before a real run:**
+1. Run the same command with `--dry-run`, without `--quiet`, and read the list.
+2. Check the bucket, the prefix and the storage service. The prompt does not show the storage service.
+3. Set `--max-delete` to a number slightly above what you expect. Consider `--if-match` if others may be changing the data.
+4. Afterwards, check the exit code. If it is not 0, list the bucket to see what remains; do not rely only on the totals shown.
 
-1. Run the exact command with `--dry-run` and read the list. Do not add `-q`, and make sure that `RUST_LOG` is not set. If other programs write to the bucket, the content can still change between the preview and the real run.
-2. End the prefix with `/` if you mean a folder.
-3. Enable bucket versioning or keep a backup for data that matters, and use `--delete-all-versions` only if permanent removal is intended.
-4. Set `--max-delete` to a number that you would accept losing.
-5. Check the exit code. If it is not 0, the run did not complete cleanly. A code of 0 does not exclude defects 1 to 4 and 6.
+**What this assessment cannot show:** it does not prove that there are no other defects. The assessor did not test real Amazon S3, buckets with millions of objects, Windows or Linux. Both the program and this assessment were made by AI, and AI can overlook errors. How the program behaves in long-term use by many people was not examined.
 
-**What this assessment cannot show:** reading and testing can find defects, but cannot prove that none remain. The assessor did not run s3rm against real S3 and did not review the source code of its dependencies.
-
-**Rating: 7 out of 10.**
+**Rating: 7 / 10**
 
 | | Reasons |
 |---|---|
-| For | No deletion outside the target was found. Most uncertain cases are resolved by keeping the object, reporting a failure or stopping (defect 4 is an exception). Dry-run uses the real selection code. All tests that were run pass. |
-| Against | Two defects can delete objects that the user believes are protected, without a warning. The prompt omits the most destructive option. Some failures are not reflected in the exit code or the counts. The library has more unguarded cases than the command-line program. Large buckets, real network faults and S3-compatible services are not covered by the tests. |
+| For | The deleted set matched exactly in all 144 comparison runs. Dry-run never deleted. In most uncertain cases, objects are kept or the run stops. Failures of S3 were reported through the exit code. All tests that were run passed |
+| Against | Filters on metadata and tags, and a wrong profile name, can lead to unintended deletion without a warning. The documented way to set a Lua filter in the library has no effect. The prompt omits important facts and can mislead about recovery. Some tests check little. The assessor did not verify behavior on real S3 |
 
-The rating is the assessor's judgment, not a measurement. The command-line program alone would be rated higher than the library. It applies to v1.9.0 only. Correcting defects 1 and 2 would remove the two main reasons for the deduction.
+The rating is the assessor's judgment, not a measurement. It applies to the command-line program used with the precautions above. It does not apply to use as a library with a Lua script set directly on `Config`.
 
 </details>
 

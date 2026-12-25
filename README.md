@@ -1432,65 +1432,65 @@ The rating is the assessor's judgment, not a measurement. The command-line progr
 <details>
 <summary>Click to expand the full AI assessment</summary>
 
-**Reviewed December 23, 2026 · s3rm-rs 1.9.0 · revision `a531467f`**
+**s3rm-rs 1.10.0 · revision `8c93f64a` · December 25, 2026**
 
-**s3rm lists the files again when you start the real run.** If a preview shows ten files under `logs/` and someone adds an eleventh before deletion starts, s3rm can delete all eleven. Even with `--if-match`, it uses the information from the new listing.
+**A file you never saw in the preview can be deleted.** In a local simulation, `--dry-run` showed only `logs/a`. I then changed the ETag of `logs/a` and added `logs/b` to the listing. Even with `--if-match` enabled in both runs, s3rm requested deletion of both files. It read the list again and used the new ETags.
 
-#### What determines which files can be lost?
+#### What the safeguards cover
 
-- **Target.** In a general purpose bucket, [S3 matches the beginning of a file name](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html). The prefix `logs` includes `logs-old/file`. The prefix `logs/` excludes it. An empty prefix covers the whole bucket. The [confirmation prompt](src/safety/mod.rs#L226) identifies the target and requires lowercase `yes` after trimming whitespace. It does not show the selected files or say whether old versions will be removed.
-- **Version history.** With versioning enabled, an ordinary delete hides the file behind a delete marker. [Deleting a specific version permanently removes it](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html). In a local test I set [`DELETE_ALL_VERSIONS=true`](src/config/args/mod.rs#L149) in the environment and ran the CLI with `--force`. It requested deletion of both the stored version and the marker even though I omitted `--delete-all-versions`. With `--keep-latest-only`, a current marker can be all that remains.
-- **Exclusions.** s3rm [percent-encodes tag names, tag values and metadata values](src/deleter/mod.rs#L891) before matching patterns. For a tag named `status` with the value `keep forever`, the exclusion pattern `status=keep forever` allowed a delete request in my test. The pattern `status=keep%20forever` prevented it.
-- **Changes during deletion.** By default, s3rm can delete a replacement uploaded under the same name after listing. With `--if-match`, s3rm sends the file’s ETag from the listing when available. [Amazon S3 rejects the deletion if the current ETag differs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html). The [pipeline](src/pipeline.rs#L296) rejects combining this option with `--delete-all-versions`.
+- **Location.** By default, the interactive CLI shows the target and asks for `yes` before listing files. It warns when the entire bucket is in scope. An [S3 prefix](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-prefixes.html) matches the beginning of a name. For example, `logs` also matches `logs-backup/file`. Use `logs/` to exclude that name.
+- **Changes during a run.** By default, s3rm deletes by name. With `--if-match`, it includes the ETag from that run’s listing when available. [Amazon S3 rejects the delete if the current ETag differs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html). This check does not reapply tag, age or other filters at deletion time.
+- **Tag exclusions.** The [tag filter](src/deleter/mod.rs#L908) encodes spaces as `%20`. In a local test with the tag `policy=do not delete`, the exclusion pattern `policy=do not delete` allowed deletion. The pattern `policy=do%20not%20delete` prevented it.
+- **Number of deletions.** The [shared counter](src/deleter/mod.rs#L382) counts entries after filtering, before deletion succeeds or fails. Two versions of one file count twice. By the time s3rm detects more matches than `--max-delete` allows, some deletions may already have succeeded.
+- **Version history.** On a bucket with versioning enabled, an [ordinary delete hides the file, while deletion by version ID permanently removes that version](https://docs.aws.amazon.com/AmazonS3/latest/userguide/DeletingObjectVersions.html). With `--delete-all-versions --keep-latest-only`, s3rm keeps the entry marked latest, even when it is a delete marker. In that case every older copy can be lost. Conversely, [removing a current delete marker can expose an older copy](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ManagingDelMarkers.html).
 
-#### What the client actually requested
+#### What the client sent
 
-I recorded requests from the CLI and Rust library against a local S3 simulator using dummy credentials. The rating gives one point for each of the ten safeguards below that worked in the stated case. The last three cases deliberately supplied incorrect or incomplete listings. They show how the client handles those inputs, without establishing how often they occur on any service.
+I ran the CLI and a Rust program against a local server with dummy credentials and one deletion worker. The server recorded requests and returned scripted replies. The last three rows use deliberately faulty listings to check how the client handles them. They do not establish that Amazon S3 returns such listings.
 
-| Safeguard checked | Observed result | Point |
-|---|---|---:|
-| Require explicit force for non-interactive deletion | With `FORCE=true` but no `--force`, the CLI exited 2 before listing. | 1 |
-| Send no deletes during a preview | `--dry-run` listed one file, reported one simulated deletion and sent no delete. | 1 |
-| Respect the deletion limit | With two matches, one worker and `--max-delete 1`, the request contained one file. The CLI exited 3. | 1 |
-| Keep the latest entry | With `--keep-latest-only`, the request named only the older version and left the latest delete marker alone. | 1 |
-| Report incomplete batch results | When one of two results was missing or access was denied for one file, the CLI reported one success and one error and exited 3. | 1 |
-| Preserve the condition on retry | After a `SlowDown` response for one file, s3rm retried only that file with its original ETag. | 1 |
-| Apply a Lua filter assigned by path in Rust | I set `filter_callback_lua_script` to a script designed to keep every file. The library sent a delete request without calling the filter. | 0 |
-| Reject names outside the requested prefix | The simulator returned `other/c` for `logs/`. The [listing code](src/storage/s3/mod.rs#L648) passed it along and the delete batch included it. | 0 |
-| Require an ETag when using `--if-match` | When the listing omitted it, both [single](src/deleter/single.rs#L42) and [batch](src/deleter/batch.rs#L647) requests went out without the condition. | 0 |
-| Require a version ID when removing an older copy | With `--delete-all-versions --keep-latest-only`, an older entry missing its ID produced a [delete by name alone](src/deleter/batch.rs#L643). | 0 |
+| Safeguard checked | Observed result | Met? |
+|---|---|---|
+| Refuse unattended deletion without `--force` | The CLI exited with code 2 before contacting the server. | Yes |
+| Send no deletes during a preview | The server received one listing request. The preview counted one simulated deletion. | Yes |
+| Limit three matches to two with `--max-delete 2` | The batch contained two names. The CLI exited with code 3. | Yes |
+| Distinguish individual results in a mixed batch | Of four entries, one succeeded, one returned `SlowDown`, one returned `AccessDenied` and one had no result. Only the throttled entry was retried, with its original ETag. The CLI reported two successes and two errors and exited with code 3. | Yes |
+| Preserve the latest delete marker | With `--keep-latest-only`, the request named both older version IDs and omitted the latest marker. | Yes |
+| Honor a Lua filter that always returns `false` through the CLI | The CLI skipped the file and sent no delete. | Yes |
+| Honor the same script when its path is assigned directly to the Rust configuration | The library reported no registered filter, sent a delete and reported success. | No |
+| Reject a name outside the requested prefix | The server returned `other/b` for `logs/`. The [listing code](src/storage/s3/mod.rs#L648) passed it through and the client requested its deletion. | No |
+| Require an ETag when `--if-match` is set | With the ETag missing, the client sent both [single](src/deleter/single.rs#L42) and [batch](src/deleter/batch.rs#L639) requests without a condition. | No |
+| Require a version ID when deleting an older version | With the ID missing and `--keep-latest-only` enabled, the client sent a delete by name alone. | No |
 
-**Rust library users** should check filter registration. [`Config::for_target`](src/config/mod.rs#L135) enables force and leaves dry run off. The [pipeline checks for a registered callback](src/pipeline.rs#L884). Loading the same script through [`build_config_from_args`](src/config/args/mod.rs#L831) registered it and prevented the delete. The builder executes top-level Lua code before confirmation, including during a preview.
+**Rust library users.** [`Config::for_target`](src/config/mod.rs#L135) sets `force = true` and leaves `dry_run = false`. Assigning `filter_callback_lua_script` stores the path, but the [pipeline](src/pipeline.rs#L890) checks for a registered callback. In a second Rust test, passing the script to [`build_config_from_args`](src/config/args/mod.rs#L613) via `--filter-callback-lua-script` registered the filter and prevented deletion. Check `config.filter_manager.is_callback_registered()` before relying on a callback.
 
-#### What the result tells you
+#### How to interpret a result
 
-The [shared limit](src/deleter/mod.rs#L382) counts selected entries before success is known. Versions and markers count separately. A failure or cancellation can leave fewer deletions than the limit. The [batch handler](src/deleter/batch.rs#L453) checks individual outcomes. A failed batch request stops the pipeline, while individual failures normally allow other work to continue.
+**Exit code 0 does not prove that every intended file was deleted.** Declining the prompt returns 0. In another local test, a Lua event script missing `on_event` produced warnings, a delete request and exit code 0 even with `--warn-as-error`. That option promotes warnings recorded by the [pipeline](src/pipeline.rs#L575). Some warnings appear only in the log.
 
-The [CLI](src/bin/s3rm/main.rs#L151) exits 0 even when the user declines confirmation. A pipeline warning alone produces exit 3. A handled Ctrl+C produces exit 130. Listing and deletion overlap. Stopping cannot undo completed deletions, and requests already sent can still take effect. [Aborting stalled tasks](src/pipeline.rs#L546) can leave totals incomplete. s3rm does not list the final contents to verify them.
+Listing, filtering and deletion overlap. An error or Ctrl+C can leave earlier deletions in place, and requests already sent may finish after cancellation. The client does not list the bucket again to verify the final contents. Check the remaining files and versions independently, especially after an interruption or partial failure.
 
 #### Review scope and test evidence
 
-I reviewed all 95 project Rust files, including the CLI, library, tests, build script and example, plus both Lua examples. I checked the build configuration and did not audit third-party implementations.
+I reviewed the branch’s 97 Rust files and two Lua examples, including the build script, CLI, library and tests. I also checked the build and release configuration. The review excluded third-party dependency source and published binaries.
 
-- **Local tests.** On macOS, `cargo test --all-features --locked --offline --quiet` passed 1,178 tests with access to system certificates. That includes 1,104 library tests, 43 binary tests, 16 CLI integration tests and 15 documentation tests.
-- **End-to-end tests.** Clippy passed for all targets and features with `e2e_test` enabled. I did not run the 144 tests in 18 end-to-end files against AWS. They include checks of [remaining version IDs](tests/e2e_keep_latest_only.rs#L146) and [three files overwritten after listing](tests/e2e_optimistic.rs#L166).
+- On macOS ARM64, `cargo test --all-features --locked --offline` passed **1,198 tests** across the library (1,116), binary (43), CLI integration tests (24) and documentation (15).
+- With `--no-default-features`, **1,142 passed and one failed**. [The failing test](src/property_tests/cross_platform_properties.rs#L336) expects the parser to accept a Lua option when Lua support is disabled. I confirmed that the CLI rejects the option.
+- Clippy passed on all targets with `e2e_test` enabled. The 18 end-to-end (E2E) files define 144 tests. I did not rerun them against AWS. They include [a check that all 20 files remain after a preview](tests/e2e_safety.rs) and [a check that three files replaced during a run survive conditional deletion](tests/e2e_optimistic.rs).
 
-The supplied `lcov.info` combines unit and end-to-end coverage. Its 64 source records include test code. The per-file totals differ from a direct count of records with positive execution counts.
+The supplied `lcov.info` combines unit and E2E coverage across 65 files under `src/`, including test code. Its summary fields and individual records give different totals.
 
-| Measure | Sum of per-file summaries | Individual records with hits |
+| Counting method | Lines hit / counted | Functions hit / counted |
 |---|---:|---:|
-| Lines | 16,880 / 17,063 (98.93%) | 15,902 / 16,036 (99.16%) |
-| Functions | 1,870 / 1,899 (98.47%) | 2,571 / 2,797 (91.92%) |
+| Sum of file summaries (`LH/LF`, `FNH/FNF`) | 17,254 / 17,451 (98.87%) | 1,912 / 1,942 (98.46%) |
+| Individual records with positive counts (`DA`, `FNDA`) | 16,231 / 16,377 (99.11%) | 2,670 / 2,942 (90.75%) |
 
-The summaries use `LH/LF` and `FNH/FNF`. The individual counts use `DA` and `FNDA`. The report gives no separate rates by suite, branch measurements or test outcomes. It places `parse_from_args` at line 585, now [line 611](src/config/args/mod.rs#L611) after 26 lines of help text were added. Coverage shows which code ran. It cannot establish that every deletion was correct.
+Excluding test-only files and `#[cfg(test)]` items from the individual line records leaves **3,889 of 3,942 lines hit (98.66%)**. The report supplies no separate rates for the two suites, branch coverage or test pass counts. Execution alone cannot establish that a safeguard works. For example, [a passing test](src/deleter/tests.rs#L6581) explicitly expects a batch delete without an ETag when the listing omits it.
 
 #### Conclusion: can s3rm be relied on?
 
-**Yes, for routine cleanup of files you can replace, provided the files stay unchanged and the service lists them accurately.** I would not rely on s3rm alone to protect the only copy of an important file. A preview can go out of date, and the client can send a delete request even when information needed to identify the intended copy is missing.
+**Yes, for routine cleanup of replaceable files in a location you control. I would not rely on it alone to protect the only copy of important data.** Restrict deletion permissions to the intended location, pause changes while previewing and deleting, and keep a recoverable copy outside those permissions. If you must delete exactly the files you approved in a preview, s3rm cannot guarantee that.
 
-**Safety and correctness rating — 6/10.** Six of the ten equally weighted safeguards worked in the cases above. Three missed points concern faulty listings and one concerns Rust filter registration. The score does not estimate the probability of losing a file.
-
-Before deleting, limit permissions to the intended location, check the preview and keep a recoverable copy outside the tool’s reach. Afterward, check which files and versions remain, especially after a warning or interruption.
+**Safety and correctness rating — 6/10.** I gave one point for each safeguard met in the table. The four missed checks concern direct Rust filter configuration and three faulty server replies. The choice and equal weighting of these checks are my judgment. The score does not measure the likelihood of data loss.
 
 </details>
 
